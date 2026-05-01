@@ -3,16 +3,16 @@
 #include "SX127x_register.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
-#include "driver/gpio.h"
+
+#include "pins.h"
 
 QueueHandle_t interruptQueue;
-#define VERSION "1.0.0"
+#define VERSION "1.0.2"
 
 //#define FREQUENCY 452925000
 #define DEFAULTFREQUENCY 432800000
 #define DEFAULTRATE 8000
 
-#define LED 15 
 
 uint64_t freq=DEFAULTFREQUENCY;
 int      rate = DEFAULTRATE;
@@ -35,15 +35,67 @@ uint8_t *curbuffer = buffer1;
 uint8_t *prevbuffer = buffer2;
 char pcm1,pcm2;
 int bindex=0;
+int counter=0;
+
+
 
 void timerstop(){
   timerStop(timer);
+}
+
+void totalstop(){
+  mode=MODE_OFF;
+  timerstop();
+  SX127x_reset();
+  bindex=0;
   led_state =false;
   digitalWrite(LED,led_state);
 }
 
 
+void blink(int n){
+  digitalWrite(LED,LOW);
+  delay(1000);
+  for(int i = 0; i< n;i++){
+    digitalWrite(LED,HIGH);
+    delay(300);
+    digitalWrite(LED,LOW);
+    delay(300);
+  }
+  delay(1000);
+}
+
+
+bool fill_txbuffer(uint8_t *buffer, int size){
+  int n = 0;
+  uint8_t *curpos = buffer;
+  int wc = 0;
+  while(n<size){
+    int readed = Serial.read(curpos, size-n);
+    if (readed==-1) {
+      wc+=1;
+      delay(10);
+    }
+    else wc=0;
+    if (wc>20) {
+       return false;
+    }
+    n+=readed;
+    curpos+=readed;
+    /*if (readed!=0 ){
+      Serial.print(readed);
+      Serial.print('/');
+      Serial.println(n);
+    }*/
+    delay(1);
+  } 
+  return true;
+}
+
 void ARDUINO_ISR_ATTR onTimer(){
+  //led_state = !led_state;
+  //digitalWrite(LED,HIGH);
+
   if (mode==MODE_RX){
     pcm1 = SX127x_read_reg(REG_FEI_MSB);
     pcm2 =  SX127x_read_reg(REG_FEI_LSB) ; 
@@ -54,9 +106,7 @@ void ARDUINO_ISR_ATTR onTimer(){
     pcm2 = curbuffer[bindex++]-127;
     SX127x_write_reg(REG_FDEV_LSB, pcm2);
     if (bindex>cur_txsize+5){
-       mode=MODE_OFF;
-       SX127x_standby();
-       timerstop();
+       totalstop();
     }
   }
   if (bindex==BUFFERSIZE ){
@@ -75,29 +125,32 @@ void ARDUINO_ISR_ATTR onTimer(){
 
 void timerstart(){
   // Set timer frequency 
-  timer = timerBegin(1440000);
+  int tfreq = 1440000;
+  timer = timerBegin(tfreq);
   // Attach onTimer function to our timer.
   timerAttachInterrupt(timer, &onTimer);
   // Set alarm to call onTimer function every 125 microseconds.
   // Repeat the alarm (third parameter) with unlimited count = 0 (fourth parameter).
-  timerAlarm(timer, 1440000/rate, true, 0);   
+  timerAlarm(timer, tfreq/rate, true, 0);   
   led_state =true;
   digitalWrite(LED,led_state);
 }
 
 
 void setup() {
-  setCpuFrequencyMhz(240);
+  //setCpuFrequencyMhz(240);
   pinMode(LED,OUTPUT);
   digitalWrite(LED, LOW);  
-  Serial.begin(921600);
-  Serial.setRxBufferSize(BUFFERSIZE);
-  //Serial.setTimeout(1);
+  Serial.begin(230400); //921600
+  //#Serial.setPins(RX,TX, CTS, RTS_PIN)
   Serial.println("lora fm  fw " VERSION);
   //Serial.setTxTimeoutMs()
+  Serial.setRxBufferSize(8000);
+  //Serial.setTimeout(5000);
   delay(1000);
   interruptQueue = xQueueCreate( 100, 1 );
   SX127x_begin();
+  delay(100);
   SX127x_standby();
 
 }
@@ -120,8 +173,35 @@ String getValue(String data, char separator, int index)  //by Odis Harkins https
 }
 
 
-void commandprocessor(){
-  String str = Serial.readString();
+
+bool readByteWithTimeout(uint8_t* byte, unsigned long timeoutMs) {
+  unsigned long startTime = millis();
+  while (millis() - startTime < timeoutMs) {
+    if (Serial.available() > 0) {
+      *byte = Serial.read();
+      return true;
+    }
+    delay(1);  
+  }
+  
+  return false; 
+}
+
+bool readDataSize(uint16_t* dataSize, unsigned long timeoutMs) {
+  uint8_t lowByte, highByte;
+  if (!readByteWithTimeout(&lowByte, timeoutMs)) {
+    return false;
+  }
+  if (!readByteWithTimeout(&highByte, timeoutMs)) {
+    return false;
+  }
+  *dataSize = lowByte | (highByte << 8);
+  return true;
+}
+
+
+void serial_commandprocessor(){
+  String str = Serial.readStringUntil('\n');
   if(str.startsWith("init")){
     SX127x_begin();
     char vers = SX127x_read_reg(0x42);
@@ -134,17 +214,22 @@ void commandprocessor(){
       freq = (uint64_t) freq1;
       SX127x_set_frequency(&freq);       
       rate = getValue(str,':',2).toInt();          
-    
-      SX127x_set_TX_power(2, false);    // минимальная мощность
-      // set bitrate from 4.8kb/s to 48кb/s.
-      SX127x_write_reg(REG_BITRATE_MSB, 0x2);
-      SX127x_write_reg(REG_BITRATE_LSB, 0x9B);
+      int bitrate = getValue(str,':',3).toInt();          
+      int bitratevalue = 32000000/bitrate;
+      uint8_t br_lsb = bitratevalue && 0xFF;
+      uint8_t br_msb = (bitratevalue >>8) && 0xFF;
+      SX127x_write_reg(REG_BITRATE_MSB, br_msb);
+      SX127x_write_reg(REG_BITRATE_LSB, br_lsb);
+      //SX127x_write_reg(REG_BITRATE_MSB, 0x2);  // set bitrate from 4.8kb/s to 48кb/s.
+      //SX127x_write_reg(REG_BITRATE_LSB, 0x9B);
+
       //SX127x_write_reg(REG_PLL_HOP, 0xAD);   // freq hop mode 
       
       //fdev = fdev/61;
       //SX127x_write_reg(0x4, fdev>>8);
       //SX127x_write_reg(0x5, fdev&&0xff);
       Serial.println("ok");
+      digitalWrite(LED, HIGH);  
     }
     //Serial.print(str);
     bindex = 0;
@@ -169,40 +254,62 @@ void commandprocessor(){
       int pwr = getValue(str,':',1).toInt();          
       if(pwr <= 15) SX127x_set_TX_power(pwr, false); // For PWR between 2-15: Do not use the +20dBm option on PA_BOOT
       else SX127x_set_TX_power(pwr, true); // For PWR between 5-20: Enable the +20dBm option on PA_BOOT
-      Serial.write("ready\r\n");
+      
+      //Serial.print("ready ");
+      //counter = 0;
+      //Serial.print(counter);
+      //Serial.print("\r\n");
+      Serial.println("ready");
       Serial.flush();
-      while(!Serial.available()) {
-        led_state = !led_state;
-        digitalWrite(LED,led_state);
-        delay(50);
-      };
-      cur_txsize = Serial.read(curbuffer, BUFFERSIZE);
-      //Serial.print("curtxsize= ");
-      //Serial.println(cur_txsize);
-      if (cur_txsize>0 ){
+      uint16_t dataSize;
+      bool res = readDataSize(&dataSize, 3000);
+      if (dataSize == 0 || dataSize > BUFFERSIZE || !res) {
+        totalstop();
+        blink(2);
+      }      
+      cur_txsize = dataSize;
+      bool good = false;
+      good = fill_txbuffer(curbuffer, dataSize);
+      if (!good){
+        totalstop();
+        blink(3);
+      }
+      if (good ){
         SX127x_write_reg(REG_DETECT_OPTIMIZE, 0x00);   // continuous MODE
         SX127x_write_reg(REG_OP_MODE, 0x0B);   //tx MODE
         mode=MODE_TX; 
         timerstart();
       }  
-
    }
-
+  if (str.startsWith("carrier")){
+      SX127x_standby();        
+      int pwr = getValue(str,':',1).toInt();          
+      if(pwr <= 15) SX127x_set_TX_power(pwr, false); // For PWR between 2-15: Do not use the +20dBm option on PA_BOOT
+      else SX127x_set_TX_power(pwr, true); // For PWR between 5-20: Enable the +20dBm option on PA_BOOT
+      delay(100);
+      SX127x_write_reg(REG_DETECT_OPTIMIZE, 0x00);   // continuous MODE
+      SX127x_write_reg(REG_OP_MODE, 0x0B);   //tx MODE
+      delay(3000);
+      SX127x_reset();
+    }
   if(str.startsWith("stop")){
-    timerstop();
-    SX127x_standby();      
+    totalstop();
     led_state =false;
     digitalWrite(LED,led_state);
     Serial.flush();
-    mode=MODE_OFF;
   }
 
 }
 
 void loop() {
-  if (Serial.available() > 0) {
-    if(mode!=MODE_TX) commandprocessor();  
+  if (Serial.available() > 5) {
+    if(mode!=MODE_TX) {
+      serial_commandprocessor();  
+      led_state =!led_state;
+      digitalWrite(LED,led_state);
+    }
   }  
+  delay(10);
   if (mode==MODE_RX){
       char msg;
       if(xQueueReceive(interruptQueue, &msg, portMAX_DELAY)) {
@@ -215,27 +322,34 @@ void loop() {
   }  
   if (mode==MODE_TX){
     char msg;
-    Serial.write("ready\r\n");
+    counter++;
+    delay(50);
+    //Serial.print("ready ");
+    //Serial.print(42);
+    //Serial.print("\r\n"); #buggy!
+    Serial.println("ready");//
     Serial.flush();
-    led_state =!led_state;
-    digitalWrite(LED,led_state);
-    int wc=20;
-    while(!Serial.available() &&wc>0){
-       delay(50);
-       wc--;
-    };
-    if(wc==0){
-      mode=MODE_OFF;
-      timerstop();
-      SX127x_standby();
-      bindex=0;
+    uint16_t dataSize;
+    bool res = readDataSize(&dataSize, 1000);
+    if (dataSize == 0 || dataSize > BUFFERSIZE || !res) {
+        totalstop();
+        blink(4);
+        delay(1000);
+        if (dataSize==0) blink(2);
+        if (dataSize>BUFFERSIZE) blink(3);
+        if (!res) blink(4);
     }
-    txsize = Serial.read(prevbuffer, BUFFERSIZE);
-    //Serial.print("txsize= ");
-    //Serial.println(txsize);
+    else {      
+      txsize = dataSize;
+      bool good = fill_txbuffer(prevbuffer, txsize);
+      if (!good){
+        totalstop();
+        blink(5);
+      }
+    }
+    //delay(1000);
     xQueueReceive(interruptQueue, &msg, pdMS_TO_TICKS(1000));  
   }  
-
 }
 
 

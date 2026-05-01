@@ -12,10 +12,12 @@
 // Module functions
 void SX127x_write_reg(uint8_t address, uint8_t reg_value)
 {
+  SPI.beginTransaction(SPISettings(2000000, MSBFIRST, SPI_MODE0));
   digitalWrite(SX127x_SS, LOW);  // Select SX127x SPI device
   SPI.transfer(address | 0x80);             
   SPI.transfer(reg_value);
   digitalWrite(SX127x_SS, HIGH);  // Clear SX127x SPI device selection
+  SPI.endTransaction();
 }
 
 uint8_t SX127x_read_reg(uint8_t address)
@@ -32,7 +34,7 @@ uint8_t SX127x_read_reg(uint8_t address)
 void SX127x_begin(void)
 {
   SPI.begin(SX127x_SCK, SX127x_MISO, SX127x_MOSI, SX127x_SS); // Begin SPI communication
-  SPI.setFrequency(20000000);
+  SPI.setFrequency(2000000);
 
   pinMode(SX127x_SS, OUTPUT);
   digitalWrite(SX127x_SS, HIGH);  // Clear SX127x SPI device selection
