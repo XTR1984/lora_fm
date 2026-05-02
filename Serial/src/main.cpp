@@ -283,13 +283,13 @@ void serial_commandprocessor(){
    }
   if (str.startsWith("carrier")){
       SX127x_standby();        
+      SX127x_set_frequency(&freq); 
       int pwr = getValue(str,':',1).toInt();          
       if(pwr <= 15) SX127x_set_TX_power(pwr, false); // For PWR between 2-15: Do not use the +20dBm option on PA_BOOT
       else SX127x_set_TX_power(pwr, true); // For PWR between 5-20: Enable the +20dBm option on PA_BOOT
-      delay(100);
       SX127x_write_reg(REG_DETECT_OPTIMIZE, 0x00);   // continuous MODE
       SX127x_write_reg(REG_OP_MODE, 0x0B);   //tx MODE
-      delay(3000);
+      delay(5000);
       SX127x_reset();
     }
   if(str.startsWith("stop")){

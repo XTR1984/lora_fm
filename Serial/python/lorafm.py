@@ -58,7 +58,8 @@ def main():
             print('Do radio carrier transmission')
             while(1):
                 ser.write(f"carrier:{args.txpower}\r\n".encode('utf-8'))
-                time.sleep(2.9)
+                ser.flushOutput()
+                time.sleep(4.99)
 
 
     elif args.rx:
