@@ -41,6 +41,7 @@ int counter=0;
 
 void timerstop(){
   timerStop(timer);
+  timerEnd(timer);
 }
 
 void totalstop(){
@@ -48,6 +49,7 @@ void totalstop(){
   timerstop();
   SX127x_reset();
   bindex=0;
+  curbuffer = buffer1;    
   led_state =false;
   digitalWrite(LED,led_state);
 }
@@ -333,11 +335,11 @@ void loop() {
     bool res = readDataSize(&dataSize, 1000);
     if (dataSize == 0 || dataSize > BUFFERSIZE || !res) {
         totalstop();
-        blink(4);
-        delay(1000);
-        if (dataSize==0) blink(2);
-        if (dataSize>BUFFERSIZE) blink(3);
-        if (!res) blink(4);
+        //blink(4);
+        //delay(1000);
+        //if (dataSize==0) blink(2);
+        //if (dataSize>BUFFERSIZE) blink(3);
+        //if (!res) blink(4);
     }
     else {      
       txsize = dataSize;
