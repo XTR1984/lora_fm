@@ -45,7 +45,9 @@ void setup() {
   #define WIFI_STATIC_TX_BUFFER_NUM 64
   // Инициализация Wi-Fi
   WiFi.useStaticBuffers(true);
+  WiFi.setSleep(false);
   WiFi.begin(ssid, password);
+  
   WiFi.setTxPower(WIFI_POWER_7dBm);
   
   while (WiFi.status() != WL_CONNECTED) {

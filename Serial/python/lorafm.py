@@ -4,6 +4,7 @@ import argparse
 import time
 import struct
 import socket
+from datetime import datetime
 
 def send_init(ser:serial.Serial, freq, rate, bitrate):
             ser.reset_input_buffer()
@@ -51,6 +52,18 @@ def connect_to_host(host, port=1234):
         print(f"Failed to connect to {host}:{port} - {e}", file=sys.stderr)
         sys.exit(1)
 
+
+def recv_until(sock, expected, timeout=5.0):
+    """Читает из сокета, пока не получит `expected`. Бросает TimeoutError/ConnectionError."""
+    sock.settimeout(timeout)
+    data = b""
+    while not data.endswith(expected):
+        chunk = sock.recv(1)
+        if not chunk:
+            raise ConnectionError(f"сокет закрыт, получено: {data!r}")
+        data += chunk
+    return data
+
 def main():
     # Парсинг аргументов командной строки
     parser = argparse.ArgumentParser(description='Lora FM')
@@ -67,8 +80,8 @@ def main():
     parser.add_argument('--input', type=str, help='Input file (stdin if not specified)')
     parser.add_argument('--output', type=str, help='Output file (stdout if not specified)')
     parser.add_argument('--host', type=str, help='host or ip address of module')
-    parser.add_argument('--tcp-port', type=int, default=1234, help='TCP port for host connection (default: 5000)')    
-
+    parser.add_argument('--tcp-port', type=int, default=1234, help='TCP command port (default: 1234)')
+    parser.add_argument('--tcp-data-port', type=int, default=1235, help='TCP data port (default: 1235)')
     
     args = parser.parse_args()
 
@@ -83,7 +96,7 @@ def main():
     use_tcp = args.host is not None
     connection = None
 
-    bitrate = 48000*4
+    bitrate = 48000
     freq = args.freq + args.fcorr
 
     #bitrate = 8000
@@ -91,9 +104,9 @@ def main():
         connection = serial.Serial(args.port, args.baud, timeout=10, rtscts=True)
         initres = send_init(connection, freq, args.rate, bitrate)
     else:
-        connection = connect_to_host(args.host, args.tcp_port)
-        initres = send_init_tcp(connection, freq, args.rate, bitrate)
-
+        cmd_sock = connect_to_host(args.host, args.tcp_port)
+        data_sock = connect_to_host(args.host, args.tcp_data_port)
+        initres = send_init_tcp(cmd_sock, freq, args.rate, bitrate)
     if not initres:
         exit(1)
 
@@ -102,7 +115,7 @@ def main():
             while(1):
                 cmd = f"carrier:{args.txpower}\r\n".encode('utf-8')
                 if use_tcp:
-                   connection.send(cmd)
+                   cmd_sock.send(cmd)
                 else:
                    connection.write(cmd)
                    connection.flushOutput()
@@ -110,95 +123,101 @@ def main():
 
     elif args.rx:
         output = open(args.output, 'wb') if args.output else sys.stdout.buffer
-        
+
         try:
-            cmd = f"read\r\n".encode('utf-8')
+            cmd = b"read\r\n"
             if use_tcp:
-                connection.send(cmd)
+                cmd_sock.send(cmd)
             else:
                 connection.write(cmd)
-            if args.duration!=0:
+
+            if args.duration != 0:
                 print(f"Read {args.duration} samples")
             else:
                 print(f"Read samples")
-            #print(f"Sending command: {cmd.strip()}", file=sys.stderr)
-            
+
             counter = 0
             try:
                 while True:
                     if use_tcp:
-                         # TCP recv
-                         data = connection.recv(4096)
-                         if not data:
+                        if args.duration != 0:
+                            need = args.duration - counter
+                            if need <= 0:
+                                break
+                            chunk = data_sock.recv(min(16000, need))
+                        else:
+                            chunk = data_sock.recv(16000)
+                        if not chunk:
                             break
+                        data = chunk
                     else:
                         available = connection.in_waiting
                         if available > 0:
                             data = connection.read(available)
+                            
+                        else:
+                            data = b""
                     counter += len(data)
+                    print(f"[{datetime.now().strftime('%H:%M:%S.%f')[:-3]}] readed {len(data)} counter= {counter}", file=sys.stderr)
                     output.write(data)
-                    if args.duration!=0 and counter>args.duration: 
-                       if use_tcp:
-                           connection.send(b"stop\r\n")
-                       else:                       
-                          connection.write(b"stop\r\n");    
-                       break
-                        #print(f"Received {counter} bytes", end='\r', file=sys.stderr, flush=True)
+                    if args.duration != 0 and counter >= args.duration:
+                        if use_tcp:
+                            cmd_sock.send(b"stop\r\n")
+                        else:
+                            connection.write(b"stop\r\n")
+                        break
             except KeyboardInterrupt:
                 if use_tcp:
-                   connection.send(b"stop\r\n")
+                    cmd_sock.send(b"stop\r\n")
                 else:
-                   connection.write(b"stop\r\n")
+                    connection.write(b"stop\r\n")
             print(f"\nFinished. Total received: {counter} bytes", file=sys.stderr)
         finally:
             if use_tcp:
-               connection.send(b"stop\r\n")
+                pass
+                #cmd_sock.send(b"stop\r\n")
             else:
-               connection.write(b"stop\r\n")
+                connection.write(b"stop\r\n")
             if args.output and output:
                 output.close()
-    
+        
     elif args.tx:
         input_src = open(args.input, 'rb') if args.input else sys.stdin.buffer
-        
+
         try:
             cmd = f"write:{args.txpower}\r\n".encode('utf-8')
             if use_tcp:
-                connection.send(cmd)
+                cmd_sock.send(cmd)
             else:
                 connection.write(cmd)
-            print(f'Do radio transmission with power {args.txpower} on freq {freq}' )
+            print(f'Do radio transmission with power {args.txpower} on freq {freq}')
             counter = 0
             while True:
-                data = input_src.read(8000)
+                data = input_src.read(4000)
                 if not data:
                     break
-                while(True):
-                    if use_tcp:
-                       connection.settimeout(2.0)
-                       line = connection.recv(1024)
-                    else:
-                       line = connection.readline()
-                    #print(line)
-                    if line.startswith(b"ready"):
-                        #print("get ready")
-                        time.sleep(0.1)
-                        break
-                datalen = struct.pack('<H', len(data))
                 if use_tcp:
-                    connection.send(datalen)
-                    connection.send(data)
+                    data_sock.sendall(data)
                 else:
+                    while True:
+                        line = connection.readline()
+                        if line.startswith(b"ready"):
+                            time.sleep(0.1)
+                            break
+                    datalen = struct.pack('<H', len(data))
                     connection.write(datalen)
                     connection.write(data)
                     connection.flushOutput()
                 counter += len(data)
                 print(f"Sent {counter} bytes", file=sys.stderr, flush=True)
-            cmd = b"stop\r\n"               
+
+            cmd = b"stop\r\n"
             if use_tcp:
-                connection.send(cmd);    
-            else:    
-                connection.write(cmd);    
+                recv_until(cmd_sock, b"writed\r\n", 10)
+                #cmd_sock.send(cmd)
+                pass
+            else:
+                connection.write(cmd)
             print(f"\nFinished. Total sent: {counter} bytes", file=sys.stderr)
         finally:
             if args.input and input_src:

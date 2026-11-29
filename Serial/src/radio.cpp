@@ -23,10 +23,8 @@ void radio_init(){
 
 
 void radio_stop(){
-  SX127x_reset();
-  bindex=0;
-  curbuffer = buffer1;    
-  prevbuffer = buffer1;
+  //SX127x_reset();
+  SX127x_disable();
 }
 
 void radio_reset(){
@@ -53,11 +51,17 @@ void radio_rxmode(){
      SX127x_standby();      
      SX127x_write_reg(REG_DETECT_OPTIMIZE, 0x00);   // continuous MODE
      SX127x_write_reg(REG_OP_MODE, 0x05);   //rx MODE
+     cur_size = BUFFERSIZE;
+     mode = MODE_RX;
+     timerstart();
 }
 
+
 void radio_txmode(){
-        SX127x_write_reg(REG_DETECT_OPTIMIZE, 0x00);   // continuous MODE
-        SX127x_write_reg(REG_OP_MODE, 0x0B);   //tx MODE
+     SX127x_write_reg(REG_DETECT_OPTIMIZE, 0x00);   // continuous MODE
+     SX127x_write_reg(REG_OP_MODE, 0x0B);   //tx MODE
+     mode = MODE_TX;
+     timerstart();
 }
 
 void radio_set_power(int pwr){
@@ -85,11 +89,11 @@ void radio_set_bitrate(int bitrate){
 
 int radio_wait_ready(){
   char msg;
-  int r = xQueueReceive(interruptQueue, &msg, portMAX_DELAY);
+  int r = xQueueReceive(interruptQueue, &msg, 2000);
   return r ;
 }
 
-void ARDUINO_ISR_ATTR timer_handler(){
+void ARDUINO_ISR_ATTR fm_timer_handler(){
   //led_state = !led_state;
   //digitalWrite(LED,HIGH);
   char pcm1,pcm2;
@@ -97,23 +101,27 @@ void ARDUINO_ISR_ATTR timer_handler(){
     pcm1 = SX127x_read_reg(REG_FEI_MSB);
     pcm2 =  SX127x_read_reg(REG_FEI_LSB) ; 
     //uint16_t pcm = pcm1<<8 + pcm2;
-    curbuffer[bindex++] = pcm2 + 127;    //8bit sampling
+    airbuffer[bindex++] = pcm2 + 127;    //8bit sampling
   }  
   if (mode==MODE_TX){
-    pcm2 = curbuffer[bindex++]-127;
+    pcm2 = airbuffer[bindex++]-127;
     SX127x_write_reg(REG_FDEV_LSB, pcm2);
-    if (bindex>cur_txsize+5){
-       totalstop();
-    }
   }
-  if (bindex==BUFFERSIZE ){
+  if (bindex>=cur_size ){
     bindex = 0;
     char msg = 1;
-    uint8_t *tbuf = curbuffer;
-    curbuffer = prevbuffer;
-    prevbuffer = tbuf;   
-    cur_txsize = txsize;
+    mode = MODE_READY;
     xQueueSendFromISR(interruptQueue, &msg, NULL);
   }
 
+}
+
+
+void radio_swap_buffers(int sz)
+{
+    uint8_t *tbuf = airbuffer;
+    airbuffer = prevbuffer;
+    prevbuffer = tbuf;   
+    cur_size = sz;
+    //Serial.print("txsize="+String(txsize));
 }

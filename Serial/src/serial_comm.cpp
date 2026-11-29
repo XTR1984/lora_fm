@@ -68,7 +68,7 @@ void serial_commandprocessor(){
     else {  
       int freq1 = getValue(str,':',1).toInt();          
       radio_set_freq(freq1);
-      int rate = getValue(str,':',2).toInt();          
+      rate = getValue(str,':',2).toInt();          
       int bitrate = getValue(str,':',3).toInt();          
       radio_set_bitrate(bitrate);
       Serial.println("ok");
@@ -100,9 +100,9 @@ void serial_commandprocessor(){
         totalstop();
         blink(2);
       }      
-      cur_txsize = dataSize;
+      cur_size = dataSize;
       bool good = false;
-      good = fill_txbuffer(curbuffer, dataSize);
+      good = fill_txbuffer(airbuffer, dataSize);
       if (!good){
         totalstop();
         blink(3);
@@ -150,6 +150,7 @@ void serial_loop() {
       if(radio_wait_ready()) {
         led_state =!led_state;
         digitalWrite(LED,led_state);
+        radio_swap_buffers(BUFFERSIZE);
         //Serial.print((char)pcm);
         Serial.write(prevbuffer, BUFFERSIZE);
         Serial.flush();
@@ -183,6 +184,7 @@ void serial_loop() {
     }
     //delay(1000);
     radio_wait_ready();
+    radio_swap_buffers(txsize);
     //xQueueReceive(interruptQueue, &msg, pdMS_TO_TICKS(1000));  
   } 
 }

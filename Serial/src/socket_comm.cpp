@@ -15,40 +15,15 @@
 // https://docs.espressif.com/projects/esp-idf/en/v5.2.2/esp32s2/api-guides/wifi.html#how-to-improve-wi-fi-performance
 
 
-int socket_readByteWithTimeout(int s, uint8_t* byte, unsigned long timeoutMs) {
-    fd_set readfds;
-    struct timeval tv;
-    FD_ZERO(&readfds);
-    FD_SET(s, &readfds);
-    tv.tv_sec  = timeoutMs / 1000;
-    tv.tv_usec = (timeoutMs % 1000) * 1000;
-
-    int r = select(s + 1, &readfds, NULL, NULL, &tv);
-    if (r == 0) return 0;
-    if (r < 0)  return (errno == EINTR) ? 0 : -1;
-
-    int received = recv(s, byte, 1, 0);
-    if (received <= 0) return -1;   // 0 — разрыв, <0 — ошибка
-    return 1;
-}
-
-int socket_readDataSize(int s, uint16_t* dataSize, unsigned long timeoutMs) {
-    uint8_t lowByte, highByte;
-    int r = socket_readByteWithTimeout(s, &lowByte, timeoutMs);
-    if (r != 1) return r;
-    r = socket_readByteWithTimeout(s, &highByte, timeoutMs);
-    if (r != 1) return r;
-    *dataSize = (uint16_t)lowByte | ((uint16_t)highByte << 8);
-    return 1;
-}
-
-int socket_fill_txbuffer(int s, uint8_t* buffer, int size, unsigned long timeoutMs) {
+// Возврат: >0 — прочитано, 0 — таймаут, -1 — ошибка/разрыв
+static int recv_fill(int s, uint8_t *buf, int size, unsigned long timeoutMs)
+{
     int n = 0;
     unsigned long lastProgress = millis();
 
     while (n < size) {
         fd_set readfds;
-        struct timeval tv = {0, 100000};   // опрос 100 мс
+        struct timeval tv = {0, 100000};      // 100 мс
         FD_ZERO(&readfds);
         FD_SET(s, &readfds);
 
@@ -62,17 +37,108 @@ int socket_fill_txbuffer(int s, uint8_t* buffer, int size, unsigned long timeout
             continue;
         }
 
-        int readed = recv(s, buffer + n, size - n, 0);
-        if (readed == 0) return -1;        // соединение закрыто
-        if (readed < 0) {
+        int got = recv(s, buf + n, size - n, 0);
+        if (got == 0) return -1;
+        if (got < 0) {
             if (errno == EINTR) continue;
             return -1;
         }
-        n += readed;
-        lastProgress = millis();           // прогресс — сбрасываем таймаут
+        n += got;
+        lastProgress = millis();
     }
-    return 1;
+    return n;
 }
+
+// Возврат: >0 — отправлено, 0 — таймаут, -1 — ошибка/разрыв
+static int send_all(int s, const uint8_t *buf, int size, unsigned long timeoutMs)
+{
+    int n = 0;
+    unsigned long lastProgress = millis();
+
+    while (n < size) {
+        fd_set writefds;
+        struct timeval tv = {0, 100000};
+        FD_ZERO(&writefds);
+        FD_SET(s, &writefds);
+
+        int r = select(s + 1, NULL, &writefds, NULL, &tv);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (r == 0) {
+            if (millis() - lastProgress >= timeoutMs) return 0;
+            continue;
+        }
+
+        int sent = send(s, buf + n, size - n, 0);
+        if (sent <= 0) {
+            if (errno == EINTR) continue;
+            Serial.println("sent <0 ");
+            return -1;
+        }
+        n += sent;
+        lastProgress = millis();
+    }
+    return n;
+}
+
+
+static int create_listen_socket(int port)
+{
+    struct sockaddr_in addr;
+    addr.sin_addr.s_addr = htonl(INADDR_ANY);
+    addr.sin_family      = AF_INET;
+    addr.sin_port        = htons(port);
+
+    int ls = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (ls < 0) { Serial.printf("socket err %d\n", errno); return -1; }
+
+    int r = 1;
+    setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &r, sizeof(r));
+
+    if (bind(ls, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+        Serial.printf("bind %d err %d\n", port, errno);
+        closesocket(ls);
+        return -1;
+    }
+    if (listen(ls, 1) != 0) {
+        Serial.printf("listen %d err %d\n", port, errno);
+        closesocket(ls);
+        return -1;
+    }
+
+    // non-blocking, чтобы select работал и можно было проверить do_quit
+    int fl = fcntl(ls, F_GETFL, 0);
+    fcntl(ls, F_SETFL, fl | O_NONBLOCK);
+    return ls;
+}
+
+static int accept_with_select(int ls)
+{
+    fd_set readfds;
+    struct timeval tv;
+
+    while (!do_quit) {
+        FD_ZERO(&readfds);
+        FD_SET(ls, &readfds);
+        tv.tv_sec  = 1;
+        tv.tv_usec = 0;
+        int r = select(ls + 1, &readfds, NULL, NULL, &tv);
+        if (r > 0) {
+            struct sockaddr_storage remote;
+            socklen_t rlen = sizeof(remote);
+            int s = accept(ls, (struct sockaddr *)&remote, &rlen);
+            if (s >= 0) {
+                int flag = 1;
+                setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (char *)&flag, sizeof(flag));
+                return s;
+            }
+        }
+    }
+    return -1;
+}
+
 
 // Возврат: 1 — команда получена, 0 — пока нет, -1 — ошибка/разрыв
 int get_tcp_command(int s, char *buffer, int buffer_size, unsigned long timeoutMs) {
@@ -96,6 +162,7 @@ int get_tcp_command(int s, char *buffer, int buffer_size, unsigned long timeoutM
     int received = recv(s, &ch, 1, 0);
     if (received <= 0) return -1;
 
+    Serial.print(ch);
     if (sawCR) {
         if (ch != '\n') return -1;
         sawCR = false;
@@ -117,99 +184,58 @@ int get_tcp_command(int s, char *buffer, int buffer_size, unsigned long timeoutM
 void process_tcp_command(int s, const char *cmd, char *response, int resp_size) {
   response[0] = '\0';
   printf("cmd is %s", cmd);
+
   if(strncmp(cmd, "init", 4) == 0) {
-      Serial.println("get init");
-      // init:freq:rate:bitrate
-      //SX127x_begin();
+      Serial.println("got init!");
+      radio_init();
       if(radio_get_version() != 0x12) {
           snprintf(response, resp_size, "fail read version");
       } else {
           char *token = strtok((char*)cmd, ":");
-          token = strtok(NULL, ":"); // freq
-          if(token) {
-              int freq1 = atoi(token);
-              radio_set_freq(freq1);
-          }
-          
-          token = strtok(NULL, ":"); // rate
-          int rate;
-          if(token) rate = atoi(token);
-          
-          token = strtok(NULL, ":"); // bitrate
-          if(token) {
-              int bitrate = atoi(token);
-              radio_set_bitrate(bitrate);
-          }
-          
+          token = strtok(NULL, ":");            // freq
+          if(token) radio_set_freq(atoi(token));
+          token = strtok(NULL, ":");            // rate
+          if(token) {  rate = atoi(token);  }
+          token = strtok(NULL, ":");            // bitrate
+          if(token) radio_set_bitrate(atoi(token));
+
           digitalWrite(LED, HIGH);
           bindex = 0;
           snprintf(response, resp_size, "ok");
       }
   }
   else if(strncmp(cmd, "setfreq", 7) == 0) {
+      Serial.println("got setfreq!");
       char *token = strtok((char*)cmd, ":");
       token = strtok(NULL, ":");
-      if(token) {
-          SX127x_standby();
-          int freq1 = atoi(token);
-          radio_set_freq(freq1);
-          snprintf(response, resp_size, "ok");
-      }
+      if(token) { 
+        SX127x_standby(); 
+        radio_set_freq(atoi(token)); 
+        snprintf(response, resp_size, "ok"); 
+     }
   }
   else if(strncmp(cmd, "read", 4) == 0) {
-      //SX127x_standby();
+      Serial.println("got read!");
       radio_rxmode();
-      mode = MODE_RX;
-      timerstart();
+      rx_active = true;      
       snprintf(response, resp_size, "RX started");
   }
   else if(strncmp(cmd, "write", 5) == 0) {
-      Serial.println("get write");    
+      Serial.println("got write!");
       char *token = strtok((char*)cmd, ":");
       token = strtok(NULL, ":");
       if(token) {
           SX127x_standby();
-          int pwr = atoi(token);
-          radio_set_power(pwr);
-          bool begin = true;
+          radio_set_power(atoi(token));
 
-          do {
-            if(!begin) radio_wait_ready();
-            snprintf(response, resp_size, "ready");
-            send(s, response, strlen(response), 0);
-            
-            uint16_t dataSize;
-            bool res = socket_readDataSize(s, &dataSize, 1000);
-            Serial.printf("data size = %u\r\n", dataSize);    
-            if(dataSize == 0 || dataSize > BUFFERSIZE || !res) {
-                snprintf(response, resp_size, "Data error");
-                totalstop();
-                blink(2);
-                break;    
-            } else {
-                txsize = dataSize;
-                
-                bool good = socket_fill_txbuffer(s, prevbuffer, dataSize, 2000);
-                if(!good) {
-                    snprintf(response, resp_size, "Buffer error");
-                    totalstop();
-                    blink(3);
-                    break;
-                } else {
-                    Serial.println("buffer filled");
-                    if (begin){    
-                        cur_txsize = dataSize;
-                        prevbuffer = buffer2;
-                        radio_txmode();
-                        mode = MODE_TX;
-                        timerstart();
-                        snprintf(response, resp_size, "TX started");
-                        begin = false;
-                    }    
+          //  состояния TX, tcp_worker сам начнёт заполнять буферы
+          txsize    = 0;
+          cur_size = 0;
+          prevbuffer = buffer1;   
+          airbuffer = buffer2;   
+          tx_active = true;
 
-                }
-            }  
-        }while(true);
+          snprintf(response, resp_size, "TX started");
       }
   }
   else if(strncmp(cmd, "carrier", 7) == 0) {
@@ -217,10 +243,7 @@ void process_tcp_command(int s, const char *cmd, char *response, int resp_size) 
       token = strtok(NULL, ":");
       if(token) {
           SX127x_standby();
-          //radio
-          //SX127x_set_frequency(&freq);
-          int pwr = atoi(token);
-          radio_set_power(pwr);
+          radio_set_power(atoi(token));
           radio_txmode();
           snprintf(response, resp_size, "Carrier ON for 5s");
           send(s, response, strlen(response), 0);
@@ -230,6 +253,8 @@ void process_tcp_command(int s, const char *cmd, char *response, int resp_size) 
       }
   }
   else if(strncmp(cmd, "stop", 4) == 0) {
+      tx_active = false;
+      rx_active = false;
       totalstop();
       led_state = false;
       digitalWrite(LED, led_state);
@@ -239,385 +264,177 @@ void process_tcp_command(int s, const char *cmd, char *response, int resp_size) 
       snprintf(response, resp_size, "Unknown command");
   }
 }
-
  
 
 
 static void *command_worker(void *arg)
 {
-  char cmd_buffer[256];
-  char response[256];
-  int cmd_status;
+    char cmd_buffer[256];
+    char response[256];
 
-  while(1) {
-    //Serial.print("get tcp command\n");
+    while (1) {
+        int st = get_tcp_command(cmd_sock, cmd_buffer, sizeof(cmd_buffer), 1000);
+        if (st == -1) {
+            Serial.print("Command socket closed\n");
+            sighandler();
+            pthread_exit(NULL);
+        }
 
-      cmd_status = get_tcp_command(s, cmd_buffer, sizeof(cmd_buffer), 1000);
-      if(cmd_status == -1) {
-          
-        Serial.print("Connection closed or error\n");
-        sighandler();
-        pthread_exit(NULL);
-      }
-      
-      if(cmd_status == 1) {
-          Serial.print("process tcp command\n");
-          process_tcp_command(s, cmd_buffer, response, sizeof(response));
-          
-          char full_response[512];
-          snprintf(full_response, sizeof(full_response), "%s\r\n> ", response);
-          send(s, full_response, strlen(full_response), 0);
-      }
-      
-      if(do_quit) {
-          printf("Exiting command worker\n");
-          pthread_exit(NULL);
-      }
-  }
-  return NULL;
+        if (st == 1) {
+            process_tcp_command(cmd_sock, cmd_buffer, response, sizeof(response));
+
+            char full_response[512];
+            snprintf(full_response, sizeof(full_response), "%s\r\n", response);
+            send(cmd_sock, full_response, strlen(full_response), 0);
+        }
+
+        if (do_quit) {
+            printf("Exiting command worker\n");
+            pthread_exit(NULL);
+        }
+    }
+    return NULL;
 }
+
 
 
 static void *tcp_worker(void *arg)
 {
-	struct llist *curelem,*prev;
-	int bytesleft,bytessent, index;
-	struct timeval tv= {1,0};
-	struct timespec ts;
-	struct timeval tp;
-	fd_set writefds;
-	int r = 0;
+    int s = data_sock;    
+    bool begin = true;
+    while (!do_quit) {
+        
+        if (tx_active) {
+            if (begin) {
+                begin = false;
+                int got = recv_fill(s, prevbuffer, BUFFERSIZE, 1000);
+                if (got <= 0) {
+                    tx_active = false;
+                    totalstop();
+                    blink(3);
+                    continue;
+                }
+                txsize = got;
+                radio_swap_buffers(txsize);
+                radio_txmode();
+                continue;
+            }
 
+            
+            int got = recv_fill(s, prevbuffer, BUFFERSIZE, 1000);
+            if (got > 0) {
+               txsize = got;
+            }
+            else{
+                txsize = 0;
+            }
 
-	while(1) {
-		if(do_quit)
-			pthread_exit(0);
+            radio_wait_ready();
+            if (txsize>0) {
+                mode=MODE_TX;
+                radio_swap_buffers(txsize);
+            }
+            else {
+                totalstop();
+                char response[100];
+                snprintf(response, sizeof(response), "writed\r\n");
+                send(cmd_sock, response, strlen(response), 0);
+                tx_active = false;
+            }
 
-			//bytesleft = curelem->len;
-      bytesleft = 100;
-			index = 0;
-			bytessent = 0;
-			while(bytesleft > 0) {
-				FD_ZERO(&writefds);
-				FD_SET(s, &writefds);
-				tv.tv_sec = 1;
-				tv.tv_usec = 0;
-				r = select(s+1, NULL, &writefds, NULL, &tv);
-				if(r) {
-					//bytessent = send(s,  &curelem->data[index], bytesleft, 0);
-					bytesleft -= bytessent;
-					index += bytessent;
-				}
-				if(bytessent == SOCKET_ERROR || do_quit) {
-						printf("worker socket bye\n");
-						sighandler();
-						pthread_exit(NULL);
-				}
-			}
-	}
-}
-
-
-
-
-
-
-void start_tcp(){
-
-  pthread_mutex_init(&exit_cond_lock, NULL);
-  pthread_cond_init(&cond, NULL);
-  pthread_cond_init(&exit_cond, NULL);
-
-  ///
-  int client_socket;
-  int ip_protocol;
-  int socket_id;
-  int bind_err;
-  int listen_error;
-	int netPort = 1234;
-	fd_set readfds;
-	struct timeval tv= {1,0};
-	//struct timespec ts;
-	//struct timeval tp;
-	socklen_t rlen;
-	struct sockaddr_storage local, remote;
-	pthread_attr_t attr;
-
-
-  char addr_str[128];
-
-  struct sockaddr_in destAddr;
-  destAddr.sin_addr.s_addr = htonl(INADDR_ANY); //Change hostname to network byte order
-  destAddr.sin_family = AF_INET;		//Define address family as Ipv4
-  destAddr.sin_port = htons(netPort); 	//Define PORT
-  int addr_family = AF_INET;				//Define address family as Ipv4
-  ip_protocol = IPPROTO_TCP;			//Define protocol as TCP
-  inet_ntoa_r(destAddr.sin_addr, addr_str, sizeof(addr_str) - 1);
-
-  /* Create TCP socket*/
-  int  listensocket = socket(addr_family, SOCK_STREAM, ip_protocol);
-  if (listensocket < 0)
-  {
-    Serial.printf( "Unable to create socket: errno %d\r\n", errno);
-  }
-  Serial.println( "Socket created");
-
-  int r = 1;
-  setsockopt(listensocket, SOL_SOCKET, SO_REUSEADDR, (char *)&r, sizeof(int));
-  //setsockopt(listensocket, SOL_SOCKET, SO_LINGER, (char *)&ling, sizeof(ling));
-
-  /* Bind a socket to a specific IP + port */
-  bind_err = bind(listensocket, (struct sockaddr *)&destAddr, sizeof(destAddr));
-  if (bind_err != 0)
-  {
-    Serial.printf( "Socket unable to bind: errno %d\r\n", errno);
-  }
-  Serial.println( "Socket binded");
-
-  ///	
-
-  r = fcntl(listensocket, F_GETFL, 0);
-  r = fcntl(listensocket, F_SETFL, r | O_NONBLOCK);
-
-  while(1) {
-    Serial.print("listening...\n");
-    listen(listensocket,1);
-
-    while(1) {
-        FD_ZERO(&readfds);
-        FD_SET(listensocket, &readfds);
-        tv.tv_sec = 1;
-        tv.tv_usec = 0;
-        r = select(listensocket+1, &readfds, NULL, NULL, &tv);
-        if(do_quit) {
-          goto out;
-        } else if(r) {
-          rlen = sizeof(remote);
-          s = accept(listensocket,(struct sockaddr *)&remote, &rlen);
-          break;
+            
+            continue;
         }
+        
+        if (rx_active) {
+            if (radio_wait_ready()) {
+                led_state = !led_state;
+                digitalWrite(LED, led_state);
+                radio_swap_buffers(BUFFERSIZE);
+                mode=MODE_RX;
+
+                int sent = send_all(s, prevbuffer, BUFFERSIZE, 500);
+                if (sent <= 0) {
+                    // разрыв/ошибка — выходим из RX
+                    rx_active = false;
+                    totalstop();
+                    continue;
+                }
+            }
+            continue;
+        }
+
+        /* ---------- Idle ---------- */
+        vTaskDelay(10 / portTICK_PERIOD_MS);
     }
 
-  //		setsockopt(s, SOL_SOCKET, SO_LINGER, (char *)&ling, sizeof(ling));
-
-  /*		getnameinfo((struct sockaddr *)&remote, rlen,
-        remhostinfo, NI_MAXHOST,
-        remportinfo, NI_MAXSERV, NI_NUMERICSERV);*/
-    Serial.println("client accepted!"); // %s %s\n", remhostinfo, remportinfo);
-
-    
-    pthread_attr_init(&attr);
-    pthread_attr_setstacksize(&attr, 8192);
-    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_JOINABLE);
-    //r = pthread_create(&tcp_worker_thread, &attr, tcp_worker, NULL);
-    //if (r != 0) {
-       //Serial.printf("pthread_create command failed: %d\n", r);
-    //}
-    r = pthread_create(&command_thread, &attr, command_worker, NULL);
-    if (r != 0) {
-      Serial.printf("pthread_create command failed: %d\n", r);
-    }
-    pthread_attr_destroy(&attr);
-
-    void *status;
-    pthread_join(tcp_worker_thread, &status);
-    pthread_join(command_thread, &status);
-
-    closesocket(s);
-
-    Serial.println( "all threads dead..");
-
-    do_quit = 0;
-  }
-
-  out:
-    closesocket(listensocket);
-    closesocket(s);
-
-  Serial.println( "bye!");
-  while (1) { 
-    vTaskDelay(1000 / portTICK_PERIOD_MS); 
-  }
+    pthread_exit(NULL);
 }
 
 
 
-// static void *command_worker(void *arg)
-// {
-// 	int left, received = 0;
-// 	fd_set readfds;
-// 	struct command cmd={0, 0};
-// 	struct timeval tv= {1, 0};
-// 	int r = 0;
-// 	uint32_t tmp;
-
-// 	while(1) {
-// 		left=sizeof(cmd);
-// 		while(left >0) {
-// 			FD_ZERO(&readfds);
-// 			FD_SET(s, &readfds);
-// 			tv.tv_sec = 1;
-// 			tv.tv_usec = 0;
-// 			r = select(s+1, &readfds, NULL, NULL, &tv);
-// 			if(r) {
-// 				received = recv(s, (char*)&cmd+(sizeof(cmd)-left), left, 0);
-// 				left -= received;
-// 			}
-// 			if(received == SOCKET_ERROR || do_quit) {
-// 				printf("comm recv bye\n");
-// 				sighandler();
-// 				pthread_exit(NULL);
-// 			}
-// 		}
-// 		switch(cmd.cmd) {
-// 		case 0x01:
-// 			printf("set freq %d\n", ntohl(cmd.param));
-// 			rtlsdr_set_center_freq(dev,ntohl(cmd.param));
-// 			break;
-// 		case 0x02:
-// 			printf("set sample rate %d\n", ntohl(cmd.param));
-// 			rtlsdr_set_sample_rate(dev, ntohl(cmd.param));
-// 			break;
-// 		case 0x03:
-// 			printf("set gain mode %d\n", ntohl(cmd.param));
-// 			rtlsdr_set_tuner_gain_mode(dev, ntohl(cmd.param));
-// 			break;
-// 		case 0x04:
-// 			printf("set gain %d\n", ntohl(cmd.param));
-// 			rtlsdr_set_tuner_gain(dev, ntohl(cmd.param));
-// 			break;
-// 		case 0x05:
-// 			printf("set freq correction %d\n", ntohl(cmd.param));
-// 			rtlsdr_set_freq_correction(dev, ntohl(cmd.param));
-// 			break;
-// 		case 0x06:
-// 			tmp = ntohl(cmd.param);
-// 			printf("set if stage %d gain %d\n", tmp >> 16, (short)(tmp & 0xffff));
-// 			rtlsdr_set_tuner_if_gain(dev, tmp >> 16, (short)(tmp & 0xffff));
-// 			break;
-// 		case 0x07:
-// 			printf("set test mode %d\n", ntohl(cmd.param));
-// 			rtlsdr_set_testmode(dev, ntohl(cmd.param));
-// 			break;
-// 		case 0x08:
-// 			printf("set agc mode %d\n", ntohl(cmd.param));
-// 			rtlsdr_set_agc_mode(dev, ntohl(cmd.param));
-// 			break;
-// 		case 0x09:
-// 			printf("set direct sampling %d\n", ntohl(cmd.param));
-// 			rtlsdr_set_direct_sampling(dev, ntohl(cmd.param));
-// 			break;
-// 		case 0x0a:
-// 			printf("set offset tuning %d\n", ntohl(cmd.param));
-// 			rtlsdr_set_offset_tuning(dev, ntohl(cmd.param));
-// 			break;
-// 		case 0x0b:
-// 			printf("set rtl xtal %d\n", ntohl(cmd.param));
-// 			rtlsdr_set_xtal_freq(dev, ntohl(cmd.param), 0);
-// 			break;
-// 		case 0x0c:
-// 			printf("set tuner xtal %d\n", ntohl(cmd.param));
-// 			rtlsdr_set_xtal_freq(dev, 0, ntohl(cmd.param));
-// 			break;
-// 		case 0x0d:
-// 			printf("set tuner gain by index %d\n", ntohl(cmd.param));
-// 			set_gain_by_index(dev, ntohl(cmd.param));
-// 			break;
-// 		case 0x0e:
-// 			printf("set bias tee %d\n", ntohl(cmd.param));
-// 			rtlsdr_set_bias_tee(dev, (int)ntohl(cmd.param));
-// 			break;
-// 		default:
-// 			break;
-// 		}
-// 		cmd.cmd = 0xff;
-// 	}
-// }
 
 
-// static void sendDataTask(void *pvParameters)
-// {
-//     char addr_str[128];		// char array to store client IP
-//     int bytes_received;		// immediate bytes received
-//     int addr_family;		// Ipv4 address protocol variable
+void start_tcp(void)
+{
+    pthread_mutex_init(&exit_cond_lock, NULL);
+    pthread_cond_init(&cond, NULL);
+    pthread_cond_init(&exit_cond, NULL);
 
-//     while (1)
-//     {
-//         struct sockaddr_in destAddr;
-//         destAddr.sin_addr.s_addr = htonl(INADDR_ANY); //Change hostname to network byte order
-//         destAddr.sin_family = AF_INET;		//Define address family as Ipv4
-//         destAddr.sin_port = htons(tcpPort); 	//Define PORT
-//         addr_family = AF_INET;				//Define address family as Ipv4
-//         ip_protocol = IPPROTO_TCP;			//Define protocol as TCP
-//         inet_ntoa_r(destAddr.sin_addr, addr_str, sizeof(addr_str) - 1);
+    const int CMD_PORT  = 1234;
+    const int DATA_PORT = 1235;
 
-//         /* Create TCP socket*/
-//         socket_id = socket(addr_family, SOCK_STREAM, ip_protocol);
-//         if (socket_id < 0)
-//         {
-//             log_e( "Unable to create socket: errno %d", errno);
-//             break;
-//         }
-//         Serial.println( "Socket created");
+    int cmd_listen  = create_listen_socket(CMD_PORT);
+    int data_listen = create_listen_socket(DATA_PORT);
+    if (cmd_listen < 0 || data_listen < 0) {
+        Serial.println("listen socket create failed");
+        return;
+    }
 
-//         /* Bind a socket to a specific IP + port */
-//         bind_err = bind(socket_id, (struct sockaddr *)&destAddr, sizeof(destAddr));
-//         if (bind_err != 0)
-//         {
-//             log_e( "Socket unable to bind: errno %d", errno);
-//             break;
-//         }
-//         Serial.println( "Socket binded");
+    while (1) {
+        Serial.print("listening cmd/data...\n");
 
-//         /* Begin listening for clients on socket */
-//         listen_error = listen(socket_id, 3);
-//         if (listen_error != 0)
-//         {
-//             log_e( "Error occured during listen: errno %d", errno);
-//             break;
-//         }
-//         Serial.println( "Socket listening");
+        // --- ждём оба клиента ---
+        cmd_sock  = accept_with_select(cmd_listen);
+        if (cmd_sock < 0)  goto out;
+        Serial.println("cmd client accepted");
 
-//         	struct sockaddr_in sourceAddr; // Large enough for IPv4
-//         	socklen_t addrLen = sizeof(sourceAddr);
-//         	/* Accept connection to incoming client */
-//         	client_socket = accept(socket_id, (struct sockaddr *)&sourceAddr, &addrLen);
-//           int nodelay = 1;
+        data_sock = accept_with_select(data_listen);
+        if (data_sock < 0) { closesocket(cmd_sock); goto out; }
+        Serial.println("data client accepted");
 
-//           int send_buf_size = 64 * 1024;  
-//           setsockopt(client_socket, SOL_SOCKET, SO_SNDBUF, &send_buf_size, sizeof(send_buf_size));
-//           setsockopt(client_socket, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(int));
-//         	if (client_socket < 0)
-//         	{
-//         		log_e( "Unable to accept connection: errno %d", errno);
-//         		break;
-//         	}
-//         	Serial.println( "Socket accepted");
+        tx_active = false;
+        rx_active = false;
+        do_quit   = 0;
 
-//         while (1) {
-//             digitalWrite(LED,!digitalRead(LED));
-//             log_d( "Start send %d", bufi);
-//             int sent = send(client_socket,buffers[bufi] ,BUFFERL, 0);
-//             //int sent = send(client_socket,"hello" ,5, 0);
-//             if (sent < 0) {
-//                log_e( "Send failed");
-//                break;
-//             }
-                  
-                
-//             log_d( "End send %d", bufi);
-//             bufi++;
-//             if (bufi>=BUFFERN) bufi =0;
+        pthread_attr_t attr;
+        pthread_attr_init(&attr);
+        pthread_attr_setstacksize(&attr, 16384);
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_JOINABLE);
 
-// //            }    
-//             //delay(1);
-//         }
+        if (pthread_create(&command_thread, &attr, command_worker, NULL) != 0)
+            Serial.println("pthread_create command failed");
+        if (pthread_create(&tcp_worker_thread, &attr, tcp_worker, NULL) != 0)
+            Serial.println("pthread_create data failed");
 
-//         close(client_socket);
-//         close(socket_id);
-//         Serial.println( "Client disconnected");
+        pthread_attr_destroy(&attr);
 
-//     }
-//     vTaskDelete(NULL);
+        void *status;
+        pthread_join(command_thread, &status);
+        pthread_join(tcp_worker_thread, &status);
 
-// }
+        closesocket(cmd_sock);
+        closesocket(data_sock);
+        cmd_sock = data_sock = -1;
+
+        Serial.println("all threads dead..");
+        do_quit = 0;
+    }
+
+out:
+    closesocket(cmd_listen);
+    closesocket(data_listen);
+    Serial.println("bye!");
+    while (1) vTaskDelay(1000 / portTICK_PERIOD_MS);
+}
+

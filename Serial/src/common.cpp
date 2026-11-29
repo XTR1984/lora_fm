@@ -14,10 +14,10 @@ uint8_t buffer2[BUFFERSIZE];
 bool led_state = true;
 
 int txsize = 0;
-int cur_txsize = 0;
+int cur_size = 0;
 
 
-uint8_t *curbuffer = buffer1;
+uint8_t *airbuffer = buffer2;
 uint8_t *prevbuffer = buffer1;
 
 int bindex=0;
@@ -33,7 +33,7 @@ void timerstart(){
   // Set timer frequency 
   int tfreq = 1440000;
   timer = timerBegin(tfreq);
-  timerAttachInterrupt(timer, &timer_handler);
+  timerAttachInterrupt(timer, &fm_timer_handler);
   // Set alarm to call onTimer function every 125 microseconds.
   // Repeat the alarm (third parameter) with unlimited count = 0 (fourth parameter).
   timerAlarm(timer, tfreq/rate, true, 0);   
@@ -57,6 +57,9 @@ void totalstop(){
   mode=MODE_OFF;
   timerstop();
   radio_stop();
+  bindex=0;
+  airbuffer = buffer2;    
+  prevbuffer = buffer1;
   led_state =false;
   digitalWrite(LED,led_state);
 }
