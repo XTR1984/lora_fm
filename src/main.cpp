@@ -3,10 +3,9 @@
 #define TAG "main"
 #include <WiFi.h>
 
-#include "common.h"
 #include "radio.h"
-#include "serial_comm.h"
-#include "socket_comm.h"
+#include "tcp_transport.h"
+#include "app.h"
 
 
 #if __has_include("password.h")
@@ -23,8 +22,15 @@ const int tcpPort = 1234;
 
 
 
-#define VERSION "1.1.0"
+#define VERSION "1.2.0"
 
+
+//SerialTransport  serial(Serial);
+TcpTransport     tcp(1234);
+//BtSppTransport   bt;
+AppState         state;
+RadioDriver      radio(state);
+App              app(radio, state);
 
 
 void setup() {
@@ -40,7 +46,8 @@ void setup() {
   //Serial.setTxTimeoutMs()
   //Serial.setTimeout(5000);
   delay(1000);
-  radio_init();
+  radio.init();
+  radio.start();
 
   #define WIFI_STATIC_TX_BUFFER_NUM 64
   // Инициализация Wi-Fi
@@ -61,16 +68,21 @@ void setup() {
   Serial.print("RSSI Wi-Fi: ");
   Serial.print(WiFi.RSSI());       
   Serial.println(" dBm");
+  Serial.printf("WiFi sleep: %s\n", WiFi.getSleep() ? "ON" : "OFF");
+
 
   if(WiFi.isConnected()){
-    start_tcp();
+     tcp.begin();
+     app.addTransport(&tcp);
   }
+
+
+app.start();
 
 }
 
-
 void loop() {
-  serial_loop();
+   
 }
 
 

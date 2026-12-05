@@ -67,7 +67,7 @@ void SX127x_sleep(void)
 void SX127x_reset(void)
 {
   digitalWrite(SX127x_RESET, LOW); // Disable SX127x
-  delay(5);
+  delay(2);
   digitalWrite(SX127x_RESET, HIGH); // Enable SX127x
   delay(5);
 }

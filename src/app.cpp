@@ -1,0 +1,174 @@
+#include "app.h"
+#include <lwip/sockets.h>
+#include <lwip/netdb.h>
+void App::addTransport(TransportBase* t) {
+    auto* ch = new Channel{};
+    ch->app       = this;
+    ch->transport = t;
+    ch->seq       = 0;
+    ch->ready     = false;
+    ch->running   = false;
+    ch->parser.setCallback([this, ch](const PacketView& v) {
+        onPacket(ch, v);
+    });
+    channels_.push_back(ch);
+}
+
+void App::start() {
+    for (auto* ch : channels_) {
+        ch->running = true;
+        BaseType_t ok = xTaskCreatePinnedToCore(
+        &App::channelEntry,
+        ch->transport->name(),
+        8192,          
+        ch,          
+        5,             
+        &ch->taskHandle,
+        1              
+       );
+        if (ok != pdPASS) {
+            Serial.printf("[%s] task create failed\n", ch->transport->name());
+            ch->running = false;
+        }
+    }
+}
+
+void App::channelEntry(void* arg) {
+    auto* ch = static_cast<Channel*>(arg);
+    ch->app->runChannel(ch);
+    vTaskDelete(nullptr);   // must not return
+}
+
+
+void App::runChannel(Channel* ch) {
+    TransportBase* t = ch->transport;
+    Serial.printf("[%s] channel started\n", t->name());
+    
+    uint32_t bytesTotal = 0;
+    uint32_t lastReport = millis();
+    uint32_t bytesAtLastReport = 0;
+    
+    while(true)
+    while (ch->running && !state_.do_quit) {
+        uint8_t b;
+        uint8_t buf[1024];
+        int r;
+        int budget = 10;
+        while (budget-- > 0) { //  && (r = t->readByte(b)) == 1){
+            //int n = t->read(buf, sizeof(buf), 100);
+            int got = t->read(buf, 256,0);
+            if (got>0){
+                for (int i = 0; i < got; ++i) {
+                    ch->parser.feedByte(buf[i]);
+                    bytesTotal++;
+                }
+            }
+            //ch->parser.feedByte(b);
+            
+            uint32_t now = millis();
+            if (now - lastReport >= 1000) {
+                uint32_t delta = bytesTotal - bytesAtLastReport;
+                Serial.printf("%u: [%s] rx rate: %u B/s\n", now, t->name(), delta);
+                bytesAtLastReport = bytesTotal;
+                lastReport = now;
+            }
+            //if (got<0) r = got;
+        }
+
+        if (r < 0) {
+            Serial.printf("[%s] peer disconnected\n", t->name());
+            release(ch);
+            t->disconnect();
+            ch->ready = false;
+            
+        }
+
+
+        // If we are not active, we still accepted bytes above, but
+        // onPacket() will reject commands unless we can acquire().
+        // Audio TX is driven only by the active channel:
+        // if (active_ == ch && state_.tx_active) {
+        //     uint8_t frame[PKT_MAX_PAYLOAD];
+        //     uint16_t len = 0;
+        //     if (radio_.tryReadAudio(frame, sizeof(frame), len))
+        //         sendAudio(ch, frame, len);
+        // }
+
+        vTaskDelay(1 / portTICK_PERIOD_MS);
+    }
+
+    Serial.printf("[%s] channel stopped\n", t->name());
+}
+
+void App::stop() {
+    for (auto* ch : channels_) ch->running = false;
+    for (auto* ch : channels_) {
+        if (ch->taskHandle) {
+            vTaskDelete(ch->taskHandle);
+            ch->taskHandle = nullptr;
+        }
+    }
+}
+
+
+bool App::acquire(Channel* ch) {
+    if (active_ == ch) return true;         // already active
+    if (active_ != nullptr) return false;   // someone else is active
+    active_ = ch;
+    return true;
+}
+
+void App::release(Channel* ch) {
+    if (active_ == ch) active_ = nullptr;
+}
+
+
+void App::sendAck(Channel* ch, uint8_t seq,
+                  const uint8_t* p, uint16_t n) {
+    uint8_t enc[PKT_MAX_ENCODED];
+    size_t encLen = buildPacket(PktType::Ack, seq, p, n,
+                                enc, sizeof(enc));
+    if (encLen) ch->transport->write(enc, encLen, 1000);
+}
+
+void App::sendAudio(Channel* ch, const uint8_t* p, uint16_t n) {
+    uint8_t enc[PKT_MAX_ENCODED];
+    size_t encLen = buildPacket(PktType::Adpcm, ch->seq++, p, n,
+                                enc, sizeof(enc));
+    if (encLen) ch->transport->write(enc, encLen, 1000);
+}
+
+
+
+void App::onPacket(Channel* ch, const PacketView& v) {
+    if (v.type == PktType::Cmd) {
+        // Try to become the active channel.
+        if (!acquire(ch)) {
+            // Someone else is active — reject.
+            uint8_t rej[2] = { (uint8_t)v.payload[0], 1 /*busy*/ };
+            sendAck(ch, v.seq, rej, 2);
+            return;
+        }
+
+        uint8_t resp[PKT_MAX_PAYLOAD];
+        uint16_t respLen = 0;
+        if (cmd_.handle(v.payload, (uint8_t)v.payloadLen, resp, respLen)){
+            sendAck(ch, v.seq, resp, respLen);
+        }
+        return;
+    }
+
+    // Audio ingress: only active channel may push frames.
+    if (active_ == ch) {
+        switch (v.type) {
+        case PktType::Pcm:
+            radio_.queuePcm(v.payload, v.payloadLen);   
+            break;
+        case PktType::Adpcm:
+            // radio_.queueAdpcm(v.payload, v.payloadLen);
+            break;
+        default:
+            break;
+        }
+    }
+}
