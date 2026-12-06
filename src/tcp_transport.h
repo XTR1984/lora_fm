@@ -19,7 +19,6 @@ public:
     // TransportBase
     int  read(uint8_t* buf, size_t size, unsigned long timeoutMs) override;
     int  write(const uint8_t* buf, size_t size, unsigned long timeoutMs) override;
-    int  readByte(uint8_t& b) override;
     void disconnect() override { close(); }
     bool isConnected() const override { return sock_ >= 0; }
     bool tryAccept();   
@@ -31,7 +30,6 @@ private:
     int listenSock_ = -1;
     int sock_       = -1;
 
-    int  doRead(uint8_t* buf, size_t size, unsigned long timeoutMs);
     int  doWrite(const uint8_t* buf, size_t size, unsigned long timeoutMs);
     bool waitReadable(unsigned long timeoutMs);
     bool waitWritable(unsigned long timeoutMs);

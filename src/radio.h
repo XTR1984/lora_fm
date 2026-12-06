@@ -39,7 +39,7 @@ public:
     void endStream();
 
     // ---- data path ----
-    bool queuePcm(const uint8_t* p, uint16_t n, unsigned long timeoutMs = 1000);
+    bool queuePcm(const uint8_t* p, uint16_t n, unsigned long timeoutMs = 2000);
 
     // ---- RX audio callback ----
     using AudioCb = void (*)(void* ctx, const uint8_t* pcm, uint16_t len);
@@ -49,22 +49,25 @@ private:
     AppState& state;
     static RadioDriver* instance_;
     // Radio state
-    uint64_t freq = 432800000ULL;
-    SemaphoreHandle_t isrSem;
-    // Double buffer
-    static constexpr size_t RADIO_BUF_SIZE = 320;
-    uint8_t  bufA[RADIO_BUF_SIZE];
-    uint8_t  bufB[RADIO_BUF_SIZE];
-    uint8_t* fill    = bufA;
-    uint8_t* air     = bufB;
-    size_t   fillLen = 0;
+    uint64_t freq = 433800000ULL;
+    static constexpr size_t RADIO_SLOT_SIZE = 1600;   // 200 ms @ 8 kHz
+    static constexpr size_t RADIO_SLOTS     = 8;      // 1.6 s total buffer
 
+    uint8_t  slots[RADIO_SLOTS][RADIO_SLOT_SIZE];
+    size_t   slotLen[RADIO_SLOTS];     // actual bytes per slot
+    volatile uint8_t writeIdx = 0;
+    volatile uint8_t readIdx  = 0;
+    volatile uint8_t count    = 0;     // filled slots (0..RADIO_SLOTS)    
+
+    //sync
     std::mutex              mtx;
+    SemaphoreHandle_t isrSem   = nullptr;   // slot done (RX) / ring empty (TX)
+    portMUX_TYPE      ringMux  = portMUX_INITIALIZER_UNLOCKED;
     std::condition_variable cv;
-    int dropCounter;
-    // Shared with ISR
-    volatile uint8_t* airbuffer = bufB;
-    uint16_t bindex    = 0;
+
+    // ---- current slot (read by ISR) ----
+    volatile uint8_t* airbuffer = nullptr;
+    volatile uint16_t bindex    = 0;
     volatile uint16_t curSize   = 0;
     volatile uint8_t  mode      = MODE_READY;
     volatile uint32_t isrTicks = 0;

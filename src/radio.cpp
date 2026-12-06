@@ -1,4 +1,5 @@
 #include "radio.h"
+#include "debug.h"
 #include <string.h>
 #include <freertos/stream_buffer.h>
 #include <Arduino.h>
@@ -11,6 +12,8 @@ RadioDriver* RadioDriver::instance_ = nullptr;
 
 RadioDriver::RadioDriver(AppState& state) : state(state) {
     instance_ = this;
+    airbuffer = slots[0];
+    for (size_t i = 0; i < RADIO_SLOTS; i++) slotLen[i] = 0;
 }
 
 RadioDriver::~RadioDriver() {
@@ -21,6 +24,7 @@ RadioDriver::~RadioDriver() {
 
 bool RadioDriver::start() {
     running = true;
+    isrSem   = xSemaphoreCreateBinary();
     xTaskCreatePinnedToCore(
         radioEntry,
         "radio_loop",
@@ -35,8 +39,9 @@ bool RadioDriver::start() {
 
 void RadioDriver::stop() {
     running = false;
-    stopTimer();
-    vTaskDelete(radioTaskHandle);
+//    stopTimer();
+//    if (radioTaskHandle) { vTaskDelay(pdMS_TO_TICKS(50)); vTaskDelete(radioTaskHandle); radioTaskHandle = nullptr; }
+//    if (isrSem)   { vSemaphoreDelete(isrSem);   isrSem   = nullptr; }
 }
 
 void RadioDriver::radioEntry(void* arg) {
@@ -86,14 +91,27 @@ void RadioDriver::reset() {
 // ---------- stream control ----------
 
 void RadioDriver::beginRx(int rate) {
-    stopTimer();
-    SX127x_standby();
-    SX127x_write_reg(REG_DETECT_OPTIMIZE, 0x00);
-    SX127x_write_reg(REG_OP_MODE, 0x05);        // RX continuous
+    endStream();
+    //SX127x_standby();
 
-    airbuffer = bufA;
+    setFreq(state.freq);
+    delay(1);
+    
+    SX127x_write_reg(REG_DETECT_OPTIMIZE, 0x00);
+    SX127x_write_reg(REG_OP_MODE, 0x05);   // RX continuous
+
+
+    portENTER_CRITICAL(&ringMux);
+    writeIdx = 0;
+    readIdx  = 0;
+    count    = 0;
+    for (size_t i = 0; i < RADIO_SLOTS; i++) slotLen[i] = 0;
+    portEXIT_CRITICAL(&ringMux);
+
+
+    airbuffer = slots[0];
     bindex    = 0;
-    curSize   = RADIO_BUF_SIZE;
+    curSize   = RADIO_SLOT_SIZE;
     mode      = MODE_RX;
 
     startTimer(rate);
@@ -102,16 +120,38 @@ void RadioDriver::beginRx(int rate) {
 }
 
 void RadioDriver::beginTx(int rate) {
-    stopTimer();
+    //endStream();
+    delay(1);
+    setFreq(state.freq);
+    delay(1);
     SX127x_write_reg(REG_DETECT_OPTIMIZE, 0x00);
-    SX127x_write_reg(REG_OP_MODE, 0x0B);        // TX
+    SX127x_write_reg(REG_OP_MODE, 0x0B);   // TX
+    delay(1);
 
-    mode = MODE_TX;
+    portENTER_CRITICAL(&ringMux);
+    writeIdx = 0;
+    readIdx  = 0;
+    count    = 0;
+    for (size_t i = 0; i < RADIO_SLOTS; i++) slotLen[i] = 0;
+    portEXIT_CRITICAL(&ringMux);
+
+
+    mode = MODE_READY;   // ISR will start when first slot is committed
     startTimer(rate);
-
     state.tx_active = true;
     state.rx_active = false;
-    state.txBytes   = 0;
+
+
+
+}
+
+void RadioDriver::endStream() {
+    stopTimer();
+    SX127x_standby();
+    //SX127x_disable();
+    state.tx_active = false;
+    state.rx_active = false;
+    mode = MODE_READY;
 }
 
 void RadioDriver::beginCarrier(){
@@ -125,43 +165,60 @@ void RadioDriver::beginCarrier(){
   
 }
 
-void RadioDriver::endStream() {
-    stopTimer();
-    SX127x_standby();
-    SX127x_disable();
 
-    state.tx_active = false;
-    state.rx_active = false;
-}
 
 // ---------- data path ----------
 
 bool RadioDriver::queuePcm(const uint8_t* p, uint16_t n, unsigned long timeoutMs) {
-    std::unique_lock<std::mutex> lk(mtx);
-    // wait for space in fill
-    if (!cv.wait_for(lk, std::chrono::milliseconds(timeoutMs),
-                     [&]{ return fillLen + n <= RADIO_BUF_SIZE || fillLen == 0; })) {
-        return false;
+    if (n == 0) return true;
+    if (n > RADIO_SLOT_SIZE) return false;
+    unsigned long start = millis();
+    //wait for a free slot (backpressure)
+    while (true) {
+        portENTER_CRITICAL(&ringMux);
+        bool canWrite = (slotLen[writeIdx] + n <= RADIO_SLOT_SIZE) &&
+                        (slotLen[writeIdx] > 0 || count < RADIO_SLOTS - 1);
+        portEXIT_CRITICAL(&ringMux);
+        if (canWrite) break;
+        if (millis() - start >= timeoutMs) return false;
+         vTaskDelay(1 / portTICK_PERIOD_MS);
     }
-    memcpy(fill + fillLen, p, n);
-    fillLen += n;
 
+    // 2. Copy data (no critical section: ISR reads other slots)
+    memcpy(slots[writeIdx] + slotLen[writeIdx], p, n);
+    slotLen[writeIdx] += n;
+
+    // 3. Commit if full
+    if (slotLen[writeIdx] >= RADIO_SLOT_SIZE) {
+        portENTER_CRITICAL(&ringMux);
+        uint8_t next = (writeIdx + 1) % RADIO_SLOTS;
+        slotLen[next] = 0;
+        writeIdx = next;
+        count = count + 1;
+        portEXIT_CRITICAL(&ringMux);
+
+    }
+
+    #ifdef QUEUEPCMREPORT
     static uint32_t qBytes = 0;
     static uint32_t qLast = 0;
     
     qBytes += n;
     uint32_t now = millis();
     if (now - qLast >= 1000) {
-        Serial.printf("%u: queuePcm: %u B/s, fillLen=%u\n", now, qBytes, fillLen);
+        Serial.printf("%u: queuePcm: %u B/s, count=%u,  slotLen=%u\n", now, qBytes, count,  slotLen[writeIdx]);
         qBytes = 0;
         qLast = now;
+    }    
+    #endif
+    
+    if (state.tx_active && mode == MODE_READY && count>0) {
+        // TX idle: start playing now
+        xSemaphoreGive(isrSem);   // wake radioLoop
+        
     }
-    
-    
-    cv.notify_one();
     return true;
 }
-
 // ---------- timer ----------
 
 void IRAM_ATTR RadioDriver::timerTrampoline() {
@@ -192,39 +249,71 @@ void RadioDriver::stopTimer() {
 
 // ---------- ISR ----------
 
-void RadioDriver::fmTimerHandler() {
-    char pcm1, pcm2;
-    isrTicks++;
-    if (mode == MODE_RX) {
-        pcm1 = SX127x_read_reg(REG_FEI_MSB);
-        pcm2 = SX127x_read_reg(REG_FEI_LSB);
-        airbuffer[bindex++] = (uint8_t)(pcm2 + 127);
-    } else if (mode == MODE_TX) {
-        pcm2 = (char)(airbuffer[bindex++] - 127);
-        SX127x_write_reg(REG_FDEV_LSB, (uint8_t)pcm2);
+void IRAM_ATTR RadioDriver::fmTimerHandler() {
+    isrTicks = isrTicks + 1;
+    if (mode == MODE_TX) {
+        int8_t pcm = (int8_t)(airbuffer[bindex] - 127);
+        SX127x_write_reg(REG_FDEV_LSB, (uint8_t)pcm);
+        bindex = bindex + 1;
+
+        if (bindex >= curSize) {
+            bindex = 0;
+            bool got = false;
+            uint8_t* next = nullptr;
+            uint16_t len  = 0;
+            isrBuffersDone=  isrBuffersDone + 1;
+
+            portENTER_CRITICAL_ISR(&ringMux);
+            if (count > 0) {
+                next    = slots[readIdx];
+                len     = slotLen[readIdx];
+                readIdx = (readIdx + 1) % RADIO_SLOTS;
+                count = count - 1;
+                got = true;
+            }
+            portEXIT_CRITICAL_ISR(&ringMux);
+
+            if (got) {
+                airbuffer = next;
+                curSize   = len;
+
+            } else {
+                // ring empty — TX idle, tell radioLoop
+                mode = MODE_READY;
+                BaseType_t woken = pdFALSE;
+                xSemaphoreGiveFromISR(isrSem, &woken);
+                portYIELD_FROM_ISR(woken);
+            }
+        }
+        return;
     }
 
-    if (bindex > curSize) {
-        bindex = 0;
-        mode   = MODE_READY;
-        isrBuffersDone++;
-        char msg = 1;
-        state.ledToggle();
-        BaseType_t woken = pdFALSE;
-        xSemaphoreGiveFromISR(isrSem, &woken);
-        portYIELD_FROM_ISR(woken);
+    if (mode == MODE_RX) {
+        uint8_t pcm1 = SX127x_read_reg(REG_FEI_MSB);
+        uint8_t pcm2 = SX127x_read_reg(REG_FEI_LSB);
+        airbuffer[bindex] = (uint8_t)((int8_t)pcm2 + 127);
+        bindex = bindex + 1;
+
+        if (bindex >= curSize) {
+            bindex = 0;
+            mode = MODE_READY;
+            BaseType_t woken = pdFALSE;
+            xSemaphoreGiveFromISR(isrSem, &woken);
+            portYIELD_FROM_ISR(woken);
+        }
+        return;
     }
 }
 
 // ---------- radio loop ----------
 
 void RadioDriver::radioLoop() {
-    char msg;
-    uint32_t swaps = 0;
+    uint32_t switchslot = 0;
     uint32_t lastReport = millis();
     uint32_t isrLast = 0;    
-    uint32_t lastTicks = 0;    
+    uint32_t lastTicks = 0;        
     while (running) {
+        // carrier auto-off
         if (state.carrierOn &&
             (int32_t)(millis() - state.carrierDeadline) >= 0) {
             SX127x_standby();
@@ -233,60 +322,69 @@ void RadioDriver::radioLoop() {
             state.ledOff();
         }
 
-        bool haveFullBuffer = false;
-        {
-            std::unique_lock<std::mutex> lk(mtx);
-            haveFullBuffer = (fillLen >= RADIO_BUF_SIZE);
+        bool done = (xSemaphoreTake(isrSem, pdMS_TO_TICKS(10)) == pdTRUE);
+
+        // ---- RX: ISR filled a slot, ship it, arm next ----
+        if (state.rx_active && mode == MODE_READY && done) {
+            if (audioCb) audioCb(audioCtx, (const uint8_t*)airbuffer, curSize);
+            uint8_t nextIdx = (readIdx + 1) % RADIO_SLOTS;
+            readIdx   = nextIdx;
+            airbuffer = slots[nextIdx];
+            bindex    = 0;
+            curSize   = RADIO_SLOT_SIZE;
+            mode      = MODE_RX;
+            continue;
         }
 
-        bool bufferDone;
-        if (state.tx_active && mode == MODE_READY && haveFullBuffer) {
-            bufferDone = true;    // first buffer, no semaphore needed
-        } else {
-            bufferDone = (xSemaphoreTake(isrSem, pdMS_TO_TICKS(10)) == pdTRUE);
-        }
+        //---- TX: ring empty — try to restart, or stop ----
+        if (state.tx_active && mode == MODE_READY && done) {
+            bool got = false;
+            uint8_t* next = nullptr;
+            uint16_t len  = 0;
 
-        if (state.tx_active && mode == MODE_READY && bufferDone) {
-            uint8_t* buf = nullptr;
-            size_t   len = 0;
-            {
-                std::unique_lock<std::mutex> lk(mtx);
-                if (fillLen >= RADIO_BUF_SIZE) {   // full buffer ready
-                    std::swap(fill, air);
-                    buf = air;
-                    len = fillLen;
-                    fillLen = 0;
-                    swaps++;
-                  }
-                cv.notify_one();
+            portENTER_CRITICAL(&ringMux);
+            if (count > 0) {
+                next    = slots[readIdx];
+                len     = slotLen[readIdx];
+                readIdx = (readIdx + 1) % RADIO_SLOTS;
+                count =  count - 1;
+                got = true;
+                switchslot++;
             }
-            if (buf) { airbuffer = buf; bindex = 0; curSize = len; mode = MODE_TX; }
+            portEXIT_CRITICAL(&ringMux);
+
+            if (got) {
+                airbuffer = next;
+                curSize   = len;
+                bindex    = 0;
+                mode      = MODE_TX;
+                //Serial.printf("mode tx len=%u readIdx=%u count=%u\n ", len, readIdx);
+            } else {
+                // no data for a while — stop TX
+                state.tx_active = false;
+                SX127x_standby();
+                stopTimer();
+                state.ledOff();
+            }
         }
 
+        #ifdef RADIOLOOPREPORT
         uint32_t now = millis();
         if (now - lastReport >= 1000) {
             uint32_t isrNow = isrBuffersDone;   // volatile counter from ISR
-            Serial.printf("%u: radioLoop: swaps/s=%u, isrBuf/s=%u, mode=%u, fillLen=%u ISR ticks/s: %u\n",
+            Serial.printf("%u: radioLoop: swaps/s=%u, isrBuf/s=%u, mode=%u,  count=%u,  ISR ticks/s: %u\n",
                           now,
-                          swaps,
+                          switchslot,
                           isrNow - isrLast,
                           mode,
-                          fillLen,
+                          count,
                           isrTicks - lastTicks);
-            swaps     = 0;
+            switchslot     = 0;
             isrLast   = isrNow;
             lastTicks = isrTicks;
-            lastReport = now;                   // <-- update window
-        }      
-        // else if (state.rx_active && mode == MODE_READY && timerDone) {
-        //     if (audioCb) audioCb(audioCtx, (const uint8_t*)airbuffer, curSize);
+            lastReport = now;
 
-        //     uint8_t* next = (airbuffer == bufA) ? bufB : bufA;
-        //     airbuffer = next;
-        //     bindex    = 0;
-        //     curSize   = RADIO_BUF_SIZE;
-        //     mode      = MODE_RX;
-        // }
-        //vTaskDelay(1 / portTICK_PERIOD_MS);
+        }
+        #endif
     }
 }

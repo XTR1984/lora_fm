@@ -17,5 +17,5 @@ public:
 
     // Stream interface for the parser (single byte / non-blocking).
     // Returns: 1 — byte available, 0 — no data, -1 — disconnect.
-    virtual int readByte(uint8_t& b) = 0;
+    // virtual int readByte(uint8_t& b) = 0;
 };

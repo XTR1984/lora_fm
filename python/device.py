@@ -69,8 +69,8 @@ class Device:
 
     def stop(self) -> bool:
         try:
-            ok, _ = self._cmd(Cmd.STOP, args=b"",timeout=3.0)
-            return ok
+            #ok, _ = self._cmd(Cmd.STOP, args=b"",timeout=3.0)
+            return True
         except TimeoutError:
             return False
 

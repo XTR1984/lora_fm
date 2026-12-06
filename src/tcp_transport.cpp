@@ -1,4 +1,6 @@
+
 #include <Arduino.h>
+#include "debug.h"
 #include "tcp_transport.h"
 #include <lwip/sockets.h>
 #include <lwip/netdb.h>
@@ -129,66 +131,54 @@ bool TcpTransport::tryAccept() {
     return true;
 }
 
-int TcpTransport::readByte(uint8_t& b) {
-    // 1. If no client — try to accept one (non-blocking).
-    if (sock_ < 0) {
-        tryAccept();
-        return 0;                            // no data yet
-    }
-
-    // 2. Client exists — poll for a byte.
-    fd_set rfds;
-    struct timeval tv{0, 0};
-    FD_ZERO(&rfds);
-    FD_SET(sock_, &rfds);
-    int r = select(sock_ + 1, &rfds, nullptr, nullptr, &tv);
-    if (r == 0) return 0;
-    if (r < 0) return (errno == EINTR) ? 0 : -1;
-
-    int got = recv(sock_, &b, 1, 0);
-    if (got == 1) return 1;
-    if (got == 0) { close(); return -1; }    // peer closed
-    if (errno == EINTR || errno == EAGAIN) return 0;
-    return -1;
-}
-
 
 int TcpTransport::read(uint8_t* buf, size_t size, unsigned long timeoutMs) {
-     if (sock_ < 0) {
+    if (sock_ < 0) {
         tryAccept();
-        return 0;                            // no data yet
+        return 0; // нет активного подключения
     }
-    return recv(sock_, buf, size, 0);
-    //return doRead(buf, size, timeoutMs);
+
+    fd_set rfds;
+    struct timeval tv;
+    tv.tv_sec = timeoutMs / 1000;
+    tv.tv_usec = (timeoutMs % 1000) * 1000;
+
+    FD_ZERO(&rfds);
+    FD_SET(sock_, &rfds);
+
+    int r = select(sock_ + 1, &rfds, nullptr, nullptr, &tv);
+    if (r == 0) {
+        return 0; // 
+    }
+    if (r < 0) {
+        if (errno == EINTR) return 0;
+        close(); // 
+        return -1;
+    }
+
+    int got = recv(sock_, buf, size, 0);
+    if (got > 0) {
+        return got; 
+    }
+    if (got == 0) {
+        close(); 
+        return -1;
+    }
+
+    // if got < 0
+    if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
+        return 0; // socket alive
+    }
+
+    close(); // fatl (ECONNRESET, ENOTCONN )
+    return -1;
+    
 }
 
 int TcpTransport::write(const uint8_t* buf, size_t size, unsigned long timeoutMs) {
     return doWrite(buf, size, timeoutMs);
 }
 
-int TcpTransport::doRead(uint8_t* buf, size_t size, unsigned long timeoutMs) {
-    if (sock_ < 0) return -1;
-    size_t n = 0;
-    unsigned long lastProgress = millis();
-    while (n < size) {
-        unsigned long elapsed = millis() - lastProgress;
-        if (elapsed >= timeoutMs) return (n > 0) ? (int)n : 0;
-        if (!waitReadable(timeoutMs - elapsed)) {
-            if (millis() - lastProgress >= timeoutMs)
-                return (n > 0) ? (int)n : 0;
-            continue;
-        }
-        int got = recv(sock_, buf + n, size - n, 0);
-        if (got == 0) return -1;
-        if (got < 0) {
-            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) continue;
-            return -1;
-        }
-        n += got;
-        lastProgress = millis();
-    }
-    return (int)n;
-}
 
 int TcpTransport::doWrite(const uint8_t* buf, size_t size, unsigned long timeoutMs) {
     if (sock_ < 0) return -1;

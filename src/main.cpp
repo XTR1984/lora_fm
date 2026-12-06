@@ -7,6 +7,9 @@
 #include "tcp_transport.h"
 #include "app.h"
 
+#define RADIOLOOPREPORT
+#define QUEUEPCMREPORT
+#define TCPREPORT
 
 #if __has_include("password.h")
   #include "password.h"

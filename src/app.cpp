@@ -1,4 +1,5 @@
 #include "app.h"
+#include "debug.h"
 #include <lwip/sockets.h>
 #include <lwip/netdb.h>
 void App::addTransport(TransportBase* t) {
@@ -65,6 +66,7 @@ void App::runChannel(Channel* ch) {
             }
             //ch->parser.feedByte(b);
             
+            #ifdef TCPREPORT
             uint32_t now = millis();
             if (now - lastReport >= 1000) {
                 uint32_t delta = bytesTotal - bytesAtLastReport;
@@ -72,7 +74,7 @@ void App::runChannel(Channel* ch) {
                 bytesAtLastReport = bytesTotal;
                 lastReport = now;
             }
-            //if (got<0) r = got;
+            #endif
         }
 
         if (r < 0) {
