@@ -1,3 +1,4 @@
+#include "config.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 #define TAG "main"
@@ -5,11 +6,15 @@
 
 #include "radio.h"
 #include "tcp_transport.h"
+#include "serial_transport.h"
+
+
+#ifdef BT_ENABLED
+#include "btspp_transport.h"
+#endif
+
 #include "app.h"
 
-#define RADIOLOOPREPORT
-#define QUEUEPCMREPORT
-#define TCPREPORT
 
 #if __has_include("password.h")
   #include "password.h"
@@ -23,14 +28,16 @@ const char* password = WIFI_PASSWORD;
 const int tcpPort = 1234;
 
 
-
-
 #define VERSION "1.2.0"
 
 
-//SerialTransport  serial(Serial);
+SerialTransport  serial(Serial);
 TcpTransport     tcp(1234);
-//BtSppTransport   bt;
+
+#ifdef BT_ENABLED
+BluetoothSerial btspp;
+BtSppTransport   bt(btspp);
+#endif
 AppState         state;
 RadioDriver      radio(state);
 App              app(radio, state);
@@ -52,13 +59,14 @@ void setup() {
   radio.init();
   radio.start();
 
-  #define WIFI_STATIC_TX_BUFFER_NUM 64
+  //#define WIFI_STATIC_TX_BUFFER_NUM 64
   // Инициализация Wi-Fi
+#ifdef WIFI_ENABLED
   WiFi.useStaticBuffers(true);
   WiFi.setSleep(false);
   WiFi.begin(ssid, password);
   
-  WiFi.setTxPower(WIFI_POWER_7dBm);
+  //WiFi.setTxPower(WIFI_POWER_7dBm);
   
   while (WiFi.status() != WL_CONNECTED) {
     delay(500);
@@ -73,11 +81,26 @@ void setup() {
   Serial.println(" dBm");
   Serial.printf("WiFi sleep: %s\n", WiFi.getSleep() ? "ON" : "OFF");
 
-
   if(WiFi.isConnected()){
      tcp.begin();
      app.addTransport(&tcp);
   }
+#endif
+
+  #ifdef BT_ENABLED
+  Serial.printf("Free heap before BT: %u\n", ESP.getFreeHeap());
+  Serial.printf("Min free heap: %u\n", ESP.getMinFreeHeap());
+  Serial.printf("Largest block: %u\n", heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
+  if (bt.begin("Lora"))  {
+    Serial.println("Bluetooth SPP started");
+    app.addTransport(&bt);
+  }
+  #endif
+
+  app.addTransport(&serial);
+
+
+
 
 
 app.start();
@@ -85,6 +108,7 @@ app.start();
 }
 
 void loop() {
+    delay(10);
    
 }
 

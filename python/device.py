@@ -1,6 +1,7 @@
 import struct
 import time
 from enum import IntEnum
+import sys
 
 from protocol import (
     Protocol, PKT_PCM, PKT_ADPCM, PKT_OPUS, PKT_MAX_PAYLOAD,

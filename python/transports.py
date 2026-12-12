@@ -13,6 +13,8 @@ class TransportBase:
 class SerialTransport(TransportBase):
     def __init__(self, port: str, baud: int):
         self.ser = serial.Serial(port, baud, timeout=0.1, rtscts=True)
+        time.sleep(0.2)
+        self.ser.reset_input_buffer()
 
     def read(self, size: int, timeout: float) -> bytes:
         deadline = time.monotonic() + timeout

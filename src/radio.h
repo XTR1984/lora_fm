@@ -50,7 +50,7 @@ private:
     static RadioDriver* instance_;
     // Radio state
     uint64_t freq = 433800000ULL;
-    static constexpr size_t RADIO_SLOT_SIZE = 1600;   // 200 ms @ 8 kHz
+    static constexpr size_t RADIO_SLOT_SIZE = 3200;   // 200 ms @ 8 kHz
     static constexpr size_t RADIO_SLOTS     = 8;      // 1.6 s total buffer
 
     uint8_t  slots[RADIO_SLOTS][RADIO_SLOT_SIZE];
@@ -67,11 +67,13 @@ private:
 
     // ---- current slot (read by ISR) ----
     volatile uint8_t* airbuffer = nullptr;
+    volatile uint8_t* filled = nullptr;
     volatile uint16_t bindex    = 0;
     volatile uint16_t curSize   = 0;
     volatile uint8_t  mode      = MODE_READY;
     volatile uint32_t isrTicks = 0;
-    volatile uint32_t isrBuffersDone;
+    volatile uint32_t txSlots;
+    volatile uint32_t rxSlots;
 
     // Thread
     TaskHandle_t radioTaskHandle = nullptr;

@@ -32,6 +32,18 @@ void App::start() {
             ch->running = false;
         }
     }
+
+    radio_.setAudioCallback(&App::onRadioAudio, this);
+}
+
+
+TransportBase* App::getTransport(char *name){
+    if (!name) return nullptr;
+    for (auto* ch : channels_) {
+        TransportBase* t = ch->transport;
+        if(strcmp(t->name(), name)==0) return t;
+    }    
+    return nullptr;
 }
 
 void App::channelEntry(void* arg) {
@@ -45,10 +57,6 @@ void App::runChannel(Channel* ch) {
     TransportBase* t = ch->transport;
     Serial.printf("[%s] channel started\n", t->name());
     
-    uint32_t bytesTotal = 0;
-    uint32_t lastReport = millis();
-    uint32_t bytesAtLastReport = 0;
-    
     while(true)
     while (ch->running && !state_.do_quit) {
         uint8_t b;
@@ -57,24 +65,52 @@ void App::runChannel(Channel* ch) {
         int budget = 10;
         while (budget-- > 0) { //  && (r = t->readByte(b)) == 1){
             //int n = t->read(buf, sizeof(buf), 100);
-            int got = t->read(buf, 256,0);
+            int got = t->read(buf, 256,100);
             if (got>0){
                 for (int i = 0; i < got; ++i) {
                     ch->parser.feedByte(buf[i]);
-                    bytesTotal++;
+                    rxbytesTotal++;
                 }
             }
             //ch->parser.feedByte(b);
             
-            #ifdef TCPREPORT
+            #ifdef CHANNELREPORT
+            
             uint32_t now = millis();
             if (now - lastReport >= 1000) {
-                uint32_t delta = bytesTotal - bytesAtLastReport;
-                Serial.printf("%u: [%s] rx rate: %u B/s\n", now, t->name(), delta);
-                bytesAtLastReport = bytesTotal;
+                uint32_t delta_rx = rxbytesTotal - rxbytesAtLastReport;
+                uint32_t delta_tx = txbytesTotal - txbytesAtLastReport;
+                Serial.printf("%u: [%s] rx rate: %u B/s  tx_rate: %u B/s \n", now, t->name(), delta_rx, delta_tx);
+                rxbytesAtLastReport = rxbytesTotal;
+                txbytesAtLastReport = txbytesTotal;
                 lastReport = now;
+
+                #ifdef CPUUSAGEREPORT
+                char sb[1024];
+                vTaskGetRunTimeStats(sb);
+                Serial.println(sb);
+                #endif
+
             }
             #endif
+
+            // #ifdef TCPREPORT
+            // TransportBase* t = getTransport("TCP");
+            // uint32_t now = millis();
+            // uint8_t rep[250];
+            // if (now - lastReport >= 1000) {
+            //     uint32_t delta_rx = rxbytesTotal - rxbytesAtLastReport;
+            //     uint32_t delta_tx = txbytesTotal - txbytesAtLastReport;
+            //     int len =  sprintf((char*) rep, "%u: [%s] rx rate: %u B/s  tx_rate: %u B/s \n", now, t->name(), delta_rx, delta_tx);
+            //     t->write(rep, len ,1000);
+            //     rxbytesAtLastReport = rxbytesTotal;
+            //     txbytesAtLastReport = txbytesTotal;
+            //     lastReport = now;
+
+            // }
+            // #endif
+
+
         }
 
         if (r < 0) {
@@ -85,18 +121,9 @@ void App::runChannel(Channel* ch) {
             
         }
 
-
-        // If we are not active, we still accepted bytes above, but
-        // onPacket() will reject commands unless we can acquire().
-        // Audio TX is driven only by the active channel:
-        // if (active_ == ch && state_.tx_active) {
-        //     uint8_t frame[PKT_MAX_PAYLOAD];
-        //     uint16_t len = 0;
-        //     if (radio_.tryReadAudio(frame, sizeof(frame), len))
-        //         sendAudio(ch, frame, len);
-        // }
-
         vTaskDelay(1 / portTICK_PERIOD_MS);
+
+
     }
 
     Serial.printf("[%s] channel stopped\n", t->name());
@@ -125,6 +152,14 @@ void App::release(Channel* ch) {
 }
 
 
+void App::sendReport(Channel* ch, uint8_t seq, const uint8_t* msg) {
+    uint8_t enc[PKT_MAX_ENCODED];
+    size_t encLen = buildPacket(PktType::Ack, seq, msg, sizeof(msg),
+                                enc, sizeof(enc));
+    if (encLen) ch->transport->write(enc, encLen, 1000);
+}
+
+
 void App::sendAck(Channel* ch, uint8_t seq,
                   const uint8_t* p, uint16_t n) {
     uint8_t enc[PKT_MAX_ENCODED];
@@ -133,13 +168,32 @@ void App::sendAck(Channel* ch, uint8_t seq,
     if (encLen) ch->transport->write(enc, encLen, 1000);
 }
 
-void App::sendAudio(Channel* ch, const uint8_t* p, uint16_t n) {
-    uint8_t enc[PKT_MAX_ENCODED];
-    size_t encLen = buildPacket(PktType::Adpcm, ch->seq++, p, n,
-                                enc, sizeof(enc));
-    if (encLen) ch->transport->write(enc, encLen, 1000);
+bool App::sendAudio(Channel* ch, const uint8_t* p, uint16_t n) {
+    // if n > PKT_MAX_PAYLOAD, split into chunks
+    while (n > 0) {
+        uint16_t chunk = (n > 160) ? 160 : n;
+        uint8_t enc[PKT_MAX_ENCODED];
+        size_t encLen = buildPacket(PktType::Pcm, ch->seq++, p, chunk, enc, sizeof(enc));
+        if (encLen == 0) return false;
+        if (ch->transport->write(enc, encLen,200) < 0) return false; 
+        txbytesTotal+=encLen;
+        p += chunk;
+        n -= chunk;
+    }
+    return true;
 }
 
+void App::onRadioAudio(void* ctx, const uint8_t* pcm, uint16_t len) {
+    auto* self = static_cast<App*>(ctx);  
+    if (!self->active_) return;
+    if (self->active_ && !self->sendAudio(self->active_, pcm, len)) {
+        // channel dead — stop RX
+        Channel* ch = self->active_;
+        self->radio_.endStream();        
+        self->release(ch);
+        ch->transport->disconnect();
+    }
+}
 
 
 void App::onPacket(Channel* ch, const PacketView& v) {

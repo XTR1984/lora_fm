@@ -5,6 +5,7 @@ import sys
 # ---------- Packet types ----------
 PKT_CMD   = 0x01
 PKT_ACK   = 0x02
+PKT_REP   = 0x03
 PKT_PCM   = 0x0f
 PKT_ADPCM = 0x10
 PKT_OPUS  = 0x11
@@ -91,7 +92,6 @@ def parse_packet(frame: bytes):
     if crc16(raw[:HDR.size + plen]) != crc_rx:
         return None
     payload = raw[HDR.size:HDR.size + plen]
-    print(payload)
     return ptype, seq, payload
 
 class PacketParser:
@@ -145,6 +145,8 @@ class Protocol:
                 self._acks[seq] = payload
             if ev:
                 ev.set()
+        elif ptype == PKT_REP:
+            print("REPORT:", str(payload), file=sys.stderr)
         elif ptype in (PKT_PCM, PKT_ADPCM, PKT_OPUS) and self.on_audio:
             self.on_audio(ptype, seq, payload)
 

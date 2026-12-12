@@ -6,6 +6,7 @@
 enum class PktType : uint8_t {
     Cmd    = 0x01,   // command, requires ACK
     Ack    = 0x02,   // response/ACK to a command
+    Rep    = 0x03,   // report
     Pcm    = 0x0F,   // 8 bit LPCM, 
     Adpcm  = 0x10,   // IMA ADPCM audio frame
     Opus   = 0x11,   // reserved

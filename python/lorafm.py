@@ -59,7 +59,7 @@ def main():
     p.add_argument("--fcorr", type=int, default=0)
     p.add_argument("--bitrate", type=int, default=48000)
     p.add_argument("--port", default="/dev/ttyACM0")
-    p.add_argument("--baud", type=int, default=230400)
+    p.add_argument("--baud", type=int, default=115200)
     p.add_argument("--duration", type=int, default=16000,
                    help="bytes; 0 = unlimited")
     p.add_argument("--input")
