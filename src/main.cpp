@@ -64,6 +64,7 @@ void setup() {
 #ifdef WIFI_ENABLED
   WiFi.useStaticBuffers(true);
   WiFi.setSleep(false);
+  Serial.printf("Free heap before Wifi begin: %u\n", ESP.getFreeHeap());  
   WiFi.begin(ssid, password);
   
   //WiFi.setTxPower(WIFI_POWER_7dBm);
@@ -88,17 +89,19 @@ void setup() {
 #endif
 
   #ifdef BT_ENABLED
-  Serial.printf("Free heap before BT: %u\n", ESP.getFreeHeap());
+  Serial.printf("Free heap before BT start: %u\n", ESP.getFreeHeap());
   Serial.printf("Min free heap: %u\n", ESP.getMinFreeHeap());
   Serial.printf("Largest block: %u\n", heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
   if (bt.begin("Lora"))  {
     Serial.println("Bluetooth SPP started");
     app.addTransport(&bt);
+    Serial.printf("Free heap after BT transport: %u\n", ESP.getFreeHeap());
+      
   }
   #endif
 
   app.addTransport(&serial);
-
+  Serial.printf("Free heap after serial transport: %u\n", ESP.getFreeHeap());
 
 
 
@@ -108,7 +111,7 @@ app.start();
 }
 
 void loop() {
-    delay(10);
+    delay(1000);
    
 }
 

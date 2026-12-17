@@ -9,6 +9,7 @@ enum class CmdId : uint8_t {
     Write    = 5,   // rate, format
     Carrier  = 6,   //
     Stop     = 7,
+    GetRSSI  = 8
 };
 
 enum class CmdStatus : uint8_t {

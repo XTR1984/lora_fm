@@ -43,6 +43,7 @@ bool CommandDispatcher::dispatch(CmdId id, const uint8_t* a, uint16_t n,
     case CmdId::Write:    cmdWrite(a, n, out, o);    return true;
     case CmdId::Carrier:  cmdCarrier(a, n, out, o);  return true;
     case CmdId::Stop:     cmdStop(a, n, out, o);     return true;
+    case CmdId::GetRSSI:  cmdGetRSSI(a, n, out, o);  return true;
     default:
         o = ack(out, id, CmdStatus::Error, "unknown cmd");
         return true;
@@ -149,4 +150,20 @@ void CommandDispatcher::cmdStop(const uint8_t* a, uint16_t n,
 
     // Let App release the active channel.
     if (onStop_) onStop_(onStopCtx_);
+}
+
+void CommandDispatcher::cmdGetRSSI(const uint8_t* a, uint16_t n,
+                                   uint8_t* out, uint16_t& o) {
+    if (n < 4) { o = ack(out, CmdId::GetRSSI, CmdStatus::Error, "args"); return; }
+
+    uint32_t freq = rd_u32(a);
+    state.freq = freq;
+
+    int16_t rssi = radio.getRSSI(freq);   // also ends stream and returns to standby
+
+    // Binary answer: [cmdId][status][rssi:int8] -- must match python Device.get_rssi
+    out[0] = (uint8_t)CmdId::GetRSSI;
+    out[1] = (uint8_t)CmdStatus::Ok;
+    out[2] = (uint8_t)rssi;               // -90 -> 0xA6, python reads it as <b
+    o = 3;
 }

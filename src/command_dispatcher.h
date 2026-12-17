@@ -39,4 +39,5 @@ private:
     void cmdWrite(const uint8_t* a, uint16_t n, uint8_t* out, uint16_t& o);
     void cmdCarrier(const uint8_t* a, uint16_t n, uint8_t* out, uint16_t& o);
     void cmdStop(const uint8_t* a, uint16_t n, uint8_t* out, uint16_t& o);
+    void cmdGetRSSI(const uint8_t* a, uint16_t n, uint8_t* out, uint16_t& o);
 };

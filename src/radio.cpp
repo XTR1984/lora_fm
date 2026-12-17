@@ -28,7 +28,7 @@ bool RadioDriver::start() {
     xTaskCreatePinnedToCore(
         radioEntry,
         "radio_loop",
-        8192,           // Стек в байтах
+        4096,           // Стек в байтах
         this,           // Параметр (this)
         10,             // Приоритет (выше loopTask, ниже Wi-Fi)
         &radioTaskHandle,
@@ -36,6 +36,7 @@ bool RadioDriver::start() {
     );
     return true;
 }
+
 
 void RadioDriver::stop() {
     running = false;
@@ -147,6 +148,7 @@ void RadioDriver::endStream() {
     //SX127x_disable();
     state.tx_active = false;
     state.rx_active = false;
+    state.ledOff();              // LED was turned on by startTimer()
     mode = MODE_READY;
 }
 
@@ -160,7 +162,6 @@ void RadioDriver::beginCarrier(){
 
   
 }
-
 
 
 // ---------- data path ----------
@@ -383,4 +384,23 @@ void RadioDriver::radioLoop() {
         }
         #endif
     }
+}
+
+int16_t RadioDriver::getRSSI(uint32_t freqHz) {
+    endStream();                 // stop timer/ISR, standby, mode = MODE_READY
+    state.carrierOn = false;
+    state.ledOff();
+
+    setFreq(freqHz);
+
+    // FSK continuous RX, but WITHOUT the sample timer:
+    // just listen a few ms so REG_RSSI_VALUE holds a valid value.
+    SX127x_write_reg(REG_DETECT_OPTIMIZE, 0x00);
+    SX127x_write_reg(REG_OP_MODE, 0x05);   // RX continuous
+    delay(3);
+
+    int16_t rssi = SX127x_getRSSI();       // dBm (negative)
+    SX127x_standby();                      // back to standby
+    state.ledOff();
+    return rssi;
 }

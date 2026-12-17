@@ -21,7 +21,7 @@ void App::start() {
         BaseType_t ok = xTaskCreatePinnedToCore(
         &App::channelEntry,
         ch->transport->name(),
-        8192,          
+        4096,          
         ch,          
         5,             
         &ch->taskHandle,
@@ -72,8 +72,7 @@ void App::runChannel(Channel* ch) {
                     rxbytesTotal++;
                 }
             }
-            //ch->parser.feedByte(b);
-            
+                        
             #ifdef CHANNELREPORT
             
             uint32_t now = millis();

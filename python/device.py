@@ -16,6 +16,7 @@ class Cmd(IntEnum):
     WRITE    = 5
     CARRIER  = 6
     STOP     = 7
+    GETRSSI  = 8
 
 
 class StreamFormat(IntEnum):
@@ -114,7 +115,7 @@ class Device:
 
     def stream_tx(self, source, rate: int = 8000,
                   fmt: StreamFormat = StreamFormat.PCM,
-                  chunk_size: int = 160):
+                  chunk_size: int = 160, delay=0):
         """Start TX and pull chunks from `source(n)` until it returns b''.
 
         `source` is a callable that returns at most `chunk_size` bytes
@@ -139,5 +140,16 @@ class Device:
 
                 self.proto.send_audio(seq, pkt_type, data)
                 seq = (seq + 1) & 0xFF
+                if delay:
+                    time.sleep(delay)
         finally:
             self.stop()
+
+    def get_rssi(self, freq: int) -> int | None:
+        """Request RSSI at given frequency. Returns RSSI in dBm, or None on error."""
+        ack = self.proto.send_command(Cmd.GETRSSI, struct.pack("<I", freq))
+        if len(ack) < 3 or ack[0] != Cmd.GETRSSI or ack[1] != CmdStatus.OK:
+            return None
+        # ACK payload: [cmdId][status][rssi:int8]
+        rssi = struct.unpack_from("<b", ack, 2)[0]
+        return rssi

@@ -42,7 +42,8 @@ def run_tx(dev: Device, args):
         source = sys.stdin.buffer.read
 
     try:
-        dev.stream_tx(source, args.rate, StreamFormat.PCM, chunk_size=160)
+        dev.stream_tx(source, args.rate, StreamFormat.PCM,
+                      chunk_size=160, delay=args.delay)
     finally:
         if args.input:
             f.close()
@@ -66,14 +67,20 @@ def main():
     p.add_argument("--output")
     p.add_argument("--host")
     p.add_argument("--tcp-port", type=int, default=1234)
+    p.add_argument("--getrssi", action="store_true", help="Read RSSI at --freq and exit")
+    p.add_argument("--delay", type=float, default=0.0,
+                   help="pause between TX chunks, seconds (e.g. 0.01 for BT SPP)")
     args = p.parse_args()
 
-    if not (args.rx or args.tx or args.carrier):
-        p.error("specify --rx, --tx or --carrier")
+    if not (args.rx or args.tx or args.carrier or args.getrssi):
+        p.error("specify --rx, --tx, --carrier or --getrssi")
     if args.rx and args.tx:
         p.error("--rx and --tx are mutually exclusive")
 
     dev = Device(make_transport(args))
+
+
+
 
     if not dev.init(args.bitrate):
         print("init failed", file=sys.stderr)
@@ -81,9 +88,19 @@ def main():
     if not dev.set_freq(args.freq + args.fcorr):
         print("set_freq failed", file=sys.stderr)
         sys.exit(1)
+
+    if args.getrssi:
+        rssi = dev.get_rssi(args.freq + args.fcorr)
+        if rssi is None:
+            print("getrssi failed", file=sys.stderr)
+            sys.exit(1)
+        print(f"RSSI at {args.freq + args.fcorr} Hz: {rssi} dBm")
+        return
+
     if not dev.set_power(args.txpower):
         print("set_power failed", file=sys.stderr)
         sys.exit(1)
+
 
     if args.carrier:
         while True:

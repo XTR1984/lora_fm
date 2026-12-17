@@ -158,7 +158,8 @@ class Protocol:
         ev = threading.Event()
         with self._lock:
             self._pending[seq] = ev
-
+        if cmd_id == 1:
+            self.transport.write(b"\x00", timeout)
         self.transport.write(build_packet(PKT_CMD, seq, payload), timeout)
 
         if not ev.wait(timeout):

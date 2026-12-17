@@ -7,7 +7,7 @@
 #include "driver/timer.h"
 #include "app_state.h"
 
-// SX127x register helpers (provided by radio.cpp / SX127x lib)
+// SX127x register helpers 
 #include <SX127x.h>
 #include "SX127x_register.h"
 #include "pins.h"
@@ -38,6 +38,11 @@ public:
     void beginCarrier();
     void endStream();
 
+    // other
+    // One-shot RSSI measurement at freqHz: ends any active stream
+    // (timer/ISR/LED), tunes, samples RSSI and returns radio to standby.
+    int16_t getRSSI(uint32_t freqHz);
+
     // ---- data path ----
     bool queuePcm(const uint8_t* p, uint16_t n, unsigned long timeoutMs = 2000);
 
@@ -50,8 +55,8 @@ private:
     static RadioDriver* instance_;
     // Radio state
     uint64_t freq = 433800000ULL;
-    static constexpr size_t RADIO_SLOT_SIZE = 3200;   // 200 ms @ 8 kHz
-    static constexpr size_t RADIO_SLOTS     = 8;      // 1.6 s total buffer
+    static constexpr size_t RADIO_SLOT_SIZE = 800;   // 1600 - 200 ms @ 8 kHz  x8 = 1.6 s total buffer
+    static constexpr size_t RADIO_SLOTS     = 8;      // 
 
     uint8_t  slots[RADIO_SLOTS][RADIO_SLOT_SIZE];
     size_t   slotLen[RADIO_SLOTS];     // actual bytes per slot
